@@ -1,0 +1,4 @@
+# Archivos copiados del juego (ver README.md): no se versionan.
+/data/depot/*
+!/data/depot/.gitkeep
+/build/
