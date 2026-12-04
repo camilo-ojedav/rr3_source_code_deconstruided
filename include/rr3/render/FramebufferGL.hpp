@@ -74,6 +74,8 @@ struct FramebufferCaps {
     int glMajorVersion = 3;         // +0x0c
     bool f3f = false, f4a = false, f69 = false, fbe = false, fbf = false;          // IsPackedDepthStencil / IsFloat
     bool f73 = false, f8a = false, f5f = false, fb4 = false, fb5 = false, f56 = false, f55 = false;  // IsMultisample(Texture)
+    bool f37 = false;  // +0x37: mtRenderbufferGL::Init elige DEPTH_COMPONENT24 (true) o 16 (false) (inferido: "depth24 soportado")
+    bool f95 = false;  // +0x95: con f37 false, elige DEPTH_COMPONENT16_NONLINEAR_NV (true) o DEPTH_COMPONENT16 (inferido)
 };
 
 struct FramebufferServices {

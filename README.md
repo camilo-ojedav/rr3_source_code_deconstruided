@@ -26,6 +26,7 @@ probar teorías** sobre cómo funciona el original.
 | `ShaderFeaturesFile` | Formato de los archivos `feats/<dispositivo>.feats` (RC4 + XML) |
 | `ShaderFeatureVars` | Las 190 *features* de shader que conoce el motor, en orden |
 | `FramebufferGL` | Framebuffers: nueve puntos de adjunto, comprobaciones de tamaño y tipo, FBO adoptados y estado de completitud |
+| `RenderbufferGL` | Renderbuffers: formatos de color (tabla del binario), profundidad de 16/24 bits, stencil, profundidad+stencil, MSAA limitado a `GL_MAX_SAMPLES` y renderbuffers adoptados |
 | `ZlibInflater` | Adaptador real de descompresión sobre zlib (opcional) |
 | `ShaderKey.hpp` | Clave de 64 caracteres con la que el juego cifra sus archivos de shader (constante del binario) |
 
@@ -46,6 +47,7 @@ Sin CMake, por ejemplo con GCC, cada prueba se compila con sus fuentes:
 
 ```
 g++ -std=c++20 -Iinclude tests/unit/test_framebuffer.cpp src/render/FramebufferGL.cpp -o test_framebuffer
+g++ -std=c++20 -Iinclude tests/unit/test_renderbuffer.cpp src/render/RenderbufferGL.cpp src/render/FramebufferGL.cpp -o test_renderbuffer
 g++ -std=c++20 -Iinclude tests/unit/test_shader_manager.cpp src/render/ShaderManager.cpp src/render/ShaderFeaturesFile.cpp \
     src/render/ShaderGL.cpp src/render/TextureGL.cpp src/render/FramebufferGL.cpp -o test_shader_manager
 ```
@@ -95,5 +97,5 @@ Si la reconstrucción de los formatos fuese incorrecta aparecerían errores o av
 ## Qué falta por reconstruir
 
 Constructor y variaciones de `ShaderGL`, `ClearAllShaderVariations` y el final de `reloadShaderFeatures` en `ShaderManager`,
-`CreateAttachments` y el constructor de `FramebufferGL`, la carga de texturas PVR/DDS (`LoadFromData`) y el registro de objetos
+`CreateAttachments` y el constructor de `FramebufferGL`, `mtVertexBufferGL` y `mtIndexBufferGL`, la carga de texturas PVR/DDS (`LoadFromData`) y el registro de objetos
 volátiles. Cada cabecera lista, al principio, lo que reconstruye y lo que no.
