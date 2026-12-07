@@ -20,13 +20,19 @@ probar teorías** sobre cómo funciona el original.
 
 | Clase | Qué reconstruye |
 |---|---|
-| `TextureGL` | Texturas OpenGL: creación, filtros, repetición, mipmaps, carga desde memoria y textura de error |
-| `ShaderGL` | Compilación y enlace de shaders, mensajes de error y caché de binarios de programa |
-| `ShaderManager` | Registro de shaders: lectura de archivos cifrados, `//%include`, directivas `//%feature`/`//%precompile`/`//%attributeID` y tabla de *features* por dispositivo |
+| `TextureGL` | Texturas OpenGL: creación, filtros, repetición, mipmaps, carga PVR/DDS (con descompresión PVRTC por software como respaldo) y TGA, textura de error y registro como objeto volátil |
+| `TextureReader` | Cabeceras PVR v3, PVR antiguo y DDS: formato, caras, niveles y datos de cada nivel; tamaños de todos los formatos (DXT, ETC, ATC, PVRTC, ASTC) |
+| `TextureFormatInfo` | Consultas de formato de `mtGLWrapper`: soporte según el dispositivo y constantes GL (tablas del binario) |
+| `ShaderGL` | Compilación y enlace de shaders, mensajes de error, caché de binarios de programa y variaciones por *features* (defines comunes + defines de *features* + fuente; shader de error si falla) |
+| `ShaderManager` | Registro de shaders: lectura de archivos cifrados, `//%include`, directivas `//%feature`/`//%precompile`/`//%attributeID` y tabla de *features* por dispositivo, final de la recarga de *features* (quita FRAMEBUFFER_FETCH si el driver no lo admite), borrado de variaciones y recreación tras perder el contexto |
+| `ShaderBackendGL` | Une `ShaderManager` y `ShaderGL`: un `ShaderGL` por shader cargado (en el original es la propia subclase `mtShaderGL`) |
 | `ShaderFeaturesFile` | Formato de los archivos `feats/<dispositivo>.feats` (RC4 + XML) |
 | `ShaderFeatureVars` | Las 190 *features* de shader que conoce el motor, en orden |
 | `FramebufferGL` | Framebuffers: nueve puntos de adjunto, comprobaciones de tamaño y tipo, FBO adoptados y estado de completitud |
 | `RenderbufferGL` | Renderbuffers: formatos de color (tabla del binario), profundidad de 16/24 bits, stencil, profundidad+stencil, MSAA limitado a `GL_MAX_SAMPLES` y renderbuffers adoptados |
+| `VolatileManager` | Recursos GL que mueren al perder el contexto: registro de objetos, invalidación y aviso a sus dueños (`VolatileHandler`), todo o paso a paso |
+| `IndexBufferGL` | Buffers de índices en modo GPU (con copia en memoria para recrearlos) o en modo cliente, índices de 16/32 bits, caché de enlace, `createInstance` y lista `mtIBManager`; al perder el contexto solo se invalidan los de GPU |
+| `VertexBufferGL` | Buffers de vértices: base `mtVertexBuffer` (16 atributos, id), variante sin GL, modo GPU/cliente, tipos de atributo, `mapBuffer`/`unMapBuffer`, restauración tras perder el contexto, fábrica y lista `mtVBManager` |
 | `ZlibInflater` | Adaptador real de descompresión sobre zlib (opcional) |
 | `ShaderKey.hpp` | Clave de 64 caracteres con la que el juego cifra sus archivos de shader (constante del binario) |
 
@@ -48,8 +54,13 @@ Sin CMake, por ejemplo con GCC, cada prueba se compila con sus fuentes:
 ```
 g++ -std=c++20 -Iinclude tests/unit/test_framebuffer.cpp src/render/FramebufferGL.cpp -o test_framebuffer
 g++ -std=c++20 -Iinclude tests/unit/test_renderbuffer.cpp src/render/RenderbufferGL.cpp src/render/FramebufferGL.cpp -o test_renderbuffer
-g++ -std=c++20 -Iinclude tests/unit/test_shader_manager.cpp src/render/ShaderManager.cpp src/render/ShaderFeaturesFile.cpp \
-    src/render/ShaderGL.cpp src/render/TextureGL.cpp src/render/FramebufferGL.cpp -o test_shader_manager
+g++ -std=c++20 -Iinclude tests/unit/test_volatile.cpp src/render/VolatileManager.cpp -o test_volatile
+g++ -std=c++20 -Iinclude tests/unit/test_indexbuffer.cpp src/render/IndexBufferGL.cpp src/render/VolatileManager.cpp -o test_indexbuffer
+g++ -std=c++20 -Iinclude tests/unit/test_vertexbuffer.cpp src/render/VertexBuffer.cpp src/render/VertexBufferGL.cpp src/render/VolatileManager.cpp -o test_vertexbuffer
+g++ -std=c++20 -Iinclude tests/unit/test_render.cpp src/render/TextureGL.cpp src/render/TextureReader.cpp src/render/TextureFormats.cpp src/render/VolatileManager.cpp -o test_render
+g++ -std=c++20 -Iinclude tests/unit/test_texture_reader.cpp src/render/TextureReader.cpp src/render/TextureFormats.cpp -o test_texture_reader
+g++ -std=c++20 -Iinclude tests/unit/test_shader.cpp src/render/ShaderGL.cpp src/render/VolatileManager.cpp -o test_shader
+g++ -std=c++20 -Iinclude tests/unit/test_shader_manager.cpp src/render/ShaderManager.cpp src/render/ShaderFeaturesFile.cpp \n    src/render/ShaderGL.cpp src/render/ShaderBackendGL.cpp src/render/VolatileManager.cpp -o test_shader_manager
 ```
 
 ## Archivos que hacen falta del teléfono (solo para `rr3_real_shaders`)
@@ -90,12 +101,12 @@ Descifra y carga la tabla de *features* del dispositivo y todos los pares de sha
 ```
 features: id(FOG)=0 id(MOTION_BLUR_CAMERA_WRITE_ALPHA)=189 soportadas=171 ...
 shaders=25 pares=40 errores=0 avisos=0 mensajes=0
+variaciones=38 con_discard=10 objetos_volatiles=63
 ```
 
-Si la reconstrucción de los formatos fuese incorrecta aparecerían errores o avisos.
+Si la reconstrucción de los formatos fuese incorrecta aparecerían errores o avisos. Las variaciones se montan sobre un OpenGL falso: esto comprueba que el texto de los shaders se arma bien, no que compilen en una GPU.
 
 ## Qué falta por reconstruir
 
-Constructor y variaciones de `ShaderGL`, `ClearAllShaderVariations` y el final de `reloadShaderFeatures` en `ShaderManager`,
-`CreateAttachments` y el constructor de `FramebufferGL`, `mtVertexBufferGL` y `mtIndexBufferGL`, la carga de texturas PVR/DDS (`LoadFromData`) y el registro de objetos
-volátiles. Cada cabecera lista, al principio, lo que reconstruye y lo que no.
+`getAttributeLayoutIndex`, `toggleVertexArrays`, `mtShaderUniformCacheGL` y el texto de los shaders de error,
+`CreateAttachments` y el constructor de `FramebufferGL`, las plantillas `getInstance<…>` de `mtVertexBuffer`, `mtIndexBufferNull`, el descompresor PVRTC por software (`decompressPVRTC`) y que `FramebufferGL`, `RenderbufferGL` y los demás recursos usen `VolatileObject` en lugar de una palabra suelta. Cada cabecera lista, al principio, lo que reconstruye y lo que no.

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "rr3/render/ShaderBackendGL.hpp"
 #include "rr3/render/ShaderKey.hpp"
 #include "rr3/render/ShaderManager.hpp"
 
@@ -91,11 +92,17 @@ struct FakeStore : IShaderFileStore {
 struct FakeBackend : IShaderBackend {
     Calls& log;
     std::vector<FeatureSet> lastApplied;
+    std::map<std::string, std::vector<FeatureSet>> keysFor;  // claves que devuelve variationKeys por "vertice_fragmento"
     explicit FakeBackend(Calls& l) : log(l) {}
     void errorSources(std::string& vs, std::string& fs) override { log.push_back("errorSources"); vs = "ERR_VS"; fs = "ERR_FS"; }
     void applyFeatureSets(ShaderEntry&, const std::vector<FeatureSet>& sets) override {
         log.push_back("apply " + std::to_string(sets.size()));
         lastApplied = sets;
+    }
+    void clearVariations(ShaderEntry& s) override { log.push_back("clear " + s.vertexName + "_" + s.fragmentName); }
+    std::vector<FeatureSet> variationKeys(const ShaderEntry& s) override {
+        log.push_back("keys " + s.vertexName + "_" + s.fragmentName);
+        return keysFor[s.vertexName + "_" + s.fragmentName];
     }
     void destroy(ShaderEntry& s) override { log.push_back("destroy " + s.vertexName + "_" + s.fragmentName); }
 };
@@ -656,6 +663,261 @@ void testReleaseErrors() {
     EXPECT_CALLS(r.log, "destroy X_Y");
 }
 
+// --- final de ReloadShaderFeatures, soportadas, variaciones y handleVolatile ------------------------------------------------------
+
+const char* kFbfFeats = "<ShaderFeatures><Device name=\"Dev\"><Key>FOG</Key><Value>true</Value><Key>FRAMEBUFFER_FETCH</Key><Value>true</Value>"
+                        "</Device></ShaderFeatures>";
+
+void testReloadClearsFramebufferFetch() {
+    const auto reload = [](int context, bool fetch) {
+        Rig r;
+        putFeats(r, "Dev", kFbfFeats);
+        r.mgr.setFeatureCaps(ShaderManagerCaps{context, fetch});
+        r.mgr.reloadShaderFeatures("Dev");
+        return r.mgr.supportedFeatures();
+    };
+    CHECK(reload(0, false) == setOf({0, 1}));  // sin contexto GL no se toca
+    CHECK(reload(0, true) == setOf({0, 1}));
+    CHECK(reload(1, false) == setOf({0}));     // con contexto y sin framebuffer fetch: FRAMEBUFFER_FETCH (id 1) deja de estar soportada
+    CHECK(reload(4, false) == setOf({0}));     // cualquier contexto distinto de 0
+    CHECK(reload(1, true) == setOf({0, 1}));
+    {
+        Rig r;  // por omision (sin setFeatureCaps) es "sin contexto"
+        putFeats(r, "Dev", kFbfFeats);
+        r.mgr.reloadShaderFeatures("Dev");
+        CHECK(r.mgr.supportedFeatures() == setOf({0, 1}));
+        CHECK(r.mgr.featureVar(kFramebufferFetchVar) == 1);
+        r.mgr.reloadShaderFeatures("Nope");  // cada recarga empieza con las palabras de soportadas a cero
+        CHECK(r.mgr.supportedFeatures() == setOf({}));
+    }
+}
+
+void testSupportedFeatureSetters() {
+    Rig r;
+    r.mgr.setSupportedFeature(3, true);
+    r.mgr.setSupportedFeature(40, true);
+    r.mgr.setSupportedFeature(255, true);
+    CHECK(r.mgr.supportedFeatures() == setOf({3, 40, 255}));
+    r.mgr.setSupportedFeature(40, false);
+    r.mgr.setSupportedFeature(256, true);  // fuera de rango: se ignora
+    CHECK(r.mgr.supportedFeatures() == setOf({3, 255}));
+    // updateSupportedFeatures usa el id resuelto de FRAMEBUFFER_FETCH
+    r.mgr.declareFeature("FRAMEBUFFER_FETCH", 3);
+    r.mgr.updateShaderFeatureVars(false);
+    r.mgr.updateSupportedFeatures();  // sin contexto: nada
+    CHECK(r.mgr.supportedFeatures() == setOf({3, 255}));
+    r.mgr.setFeatureCaps(ShaderManagerCaps{1, false});
+    r.mgr.updateSupportedFeatures();
+    CHECK(r.mgr.supportedFeatures() == setOf({255}));
+    // sin declarar, el id es 0xff y se borra ese bit (como en el original)
+    Rig u;
+    u.mgr.setSupportedFeature(255, true);
+    u.mgr.setSupportedFeature(7, true);
+    u.mgr.updateShaderFeatureVars(false);
+    u.mgr.setFeatureCaps(ShaderManagerCaps{1, false});
+    u.mgr.updateSupportedFeatures();
+    CHECK(u.mgr.supportedFeatures() == setOf({7}));
+}
+
+void testClearAllAndHandleVolatile() {
+    Rig r;
+    r.store.put("C.vsh", "c");
+    r.store.put("C.fsh", "c");
+    r.store.put("A.vsh", "a");
+    r.store.put("A.fsh", "a");
+    r.mgr.loadShader("C.vsh", "C.fsh", FeatureSet{});
+    r.mgr.loadShader("A.vsh", "A.fsh", FeatureSet{});
+    r.log.clear();
+    r.mgr.clearAllShaderVariations();
+    EXPECT_CALLS(r.log, "clear A.vsh_A.fsh", "clear C.vsh_C.fsh");  // en orden de clave
+    r.backend.keysFor["A.vsh_A.fsh"] = {setOf({1}), setOf({2, 3})};
+    r.log.clear();
+    r.mgr.handleVolatile();
+    EXPECT_CALLS(r.log, "keys A.vsh_A.fsh", "clear A.vsh_A.fsh", "apply 2", "keys C.vsh_C.fsh", "clear C.vsh_C.fsh", "apply 0");
+    // las claves se piden antes de borrar y se pasan tal cual
+    r.backend.keysFor["C.vsh_C.fsh"] = {setOf({4})};
+    r.log.clear();
+    r.mgr.handleVolatile();
+    CHECK(r.log[2] == "apply 2" && r.log[5] == "apply 1" && r.backend.lastApplied == std::vector<FeatureSet>{setOf({4})});
+    Rig empty;
+    empty.mgr.clearAllShaderVariations();
+    empty.mgr.handleVolatile();
+    CHECK(empty.log.empty());
+}
+
+void testSourceProvider() {
+    Rig r;
+    putFeats(r, "Dev", "<ShaderFeatures><Device name=\"Dev\"><Key>A</Key><Value>true</Value><Key>B</Key><Value>true</Value>"
+                       "<Key>C</Key><Value>false</Value></Device></ShaderFeatures>");
+    r.mgr.reloadShaderFeatures("Dev");  // A=0, B=1, C=2
+    std::string out = "x";
+    r.mgr.writeFeatureDefines(setOf({2, 0, 9}), out);  // 9 no esta declarada
+    CHECK(out == "x#ifndef A\n#define A\n#endif\n#ifndef C\n#define C\n#endif\n");  // en orden de id
+    out.clear();
+    r.mgr.writeFeatureDefines(setOf({}), out);
+    CHECK(out.empty());
+
+    r.store.put("main", "M //%include inc");
+    r.store.put("inc", "I");
+    std::string src;
+    CHECK(r.mgr.loadSource("main", src) && src == "M //%include inc");
+    CHECK(!r.mgr.loadSource("nope", src));
+    r.mgr.expandIncludes(src);
+    CHECK(src == "M I");
+    CHECK(!r.mgr.forceHighPrecision());
+    r.mgr.setForceHighPrecision(true);
+    CHECK(r.mgr.forceHighPrecision());
+    const IShaderSourceProvider& p = r.mgr;
+    CHECK(&p.supportedFeatures() == &r.mgr.supportedFeatures());
+}
+
+// --- integracion: ShaderManager + ShaderBackendGL + ShaderGL con un GL falso ---------------------------------------------------------
+
+struct MiniGl : IShaderGlApi {
+    Calls& log;
+    std::uint32_t next = 1;
+    std::vector<std::string> sources;
+    explicit MiniGl(Calls& l) : log(l) {}
+    std::uint32_t createShader(gl::Enum) override { return next++; }
+    void shaderSource(std::uint32_t, const char* s) override { sources.push_back(s); }
+    void compileShader(std::uint32_t) override {}
+    void getShaderiv(std::uint32_t, gl::Enum p, int* out) override { *out = p == gl::kCompileStatus ? 1 : 0; }
+    std::string getShaderInfoLog(std::uint32_t, int) override { return ""; }
+    void deleteShader(std::uint32_t) override {}
+    std::uint32_t createProgram() override { return next++; }
+    void programParameteri(std::uint32_t, gl::Enum, int) override {}
+    void attachShader(std::uint32_t, std::uint32_t) override {}
+    void linkProgram(std::uint32_t) override {}
+    void getProgramiv(std::uint32_t, gl::Enum p, int* out) override { *out = p == gl::kLinkStatus ? 1 : 0; }
+    std::string getProgramInfoLog(std::uint32_t, int) override { return ""; }
+    void deleteProgram(std::uint32_t p) override { log.push_back("deleteProgram " + std::to_string(p)); }
+    gl::Enum getError() override { return gl::kNoError; }
+    void getIntegerv(gl::Enum, int* out) override { *out = 0; }
+    void programBinary(bool, std::uint32_t, std::uint32_t, const void*, int) override {}
+    void getProgramBinary(bool, std::uint32_t, int, int*, std::uint32_t*, void*) override {}
+};
+struct MiniGate : ICompileInfoGate {
+    bool isBlocked(bool) override { return false; }
+    void add(bool) override {}
+};
+struct MiniCache : IBinaryCacheStore {
+    void prepareDirectory() override {}
+    bool exists(const std::string&) override { return false; }
+    std::optional<std::vector<std::uint8_t>> read(const std::string&) override { return std::nullopt; }
+    bool write(const std::string&, const std::uint8_t*, std::size_t) override { return false; }
+    bool listKeys(std::vector<std::string>&) override { return false; }
+    void remove(const std::string&) override {}
+};
+struct MiniHasher : IHasher {
+    std::string md5Hex(std::string_view, std::string_view) override { return ""; }
+};
+struct MiniHooks : IShaderHooks {
+    void flipPrecision(std::string&) override {}
+    int attributeLayoutIndex(std::uint32_t, int) override { return 0; }
+    std::unique_ptr<IShaderUniformCache> createUniformCache(std::uint32_t) override { return std::make_unique<IShaderUniformCache>(); }
+};
+
+struct GlRig {
+    Calls log;
+    FakeLog logger{log};
+    FakeMessages msg{log};
+    FakeStore store{log};
+    FakeInflater inflater;
+    MiniGl gl{log};
+    MiniGate gate;
+    MiniCache cache;
+    MiniHasher hasher;
+    MiniHooks hooks;
+    ShaderCaps caps;
+    ShaderGlobals globals;
+    VolatileManager vm;
+    ShaderBackendGL backend{ShaderServices{gl, logger, gate, msg, cache, hasher, hooks, caps, globals}, vm};
+    ShaderManager mgr{ShaderManagerServices{store, inflater, logger, msg, backend, kKey}};
+    GlRig() {
+        caps.glMajorVersion = 2;
+        backend.attach(mgr);
+    }
+};
+
+bool contains(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
+
+int programDeletes(const Calls& log) {
+    int count = 0;
+    for (const auto& c : log) count += c.rfind("deleteProgram", 0) == 0 ? 1 : 0;
+    return count;
+}
+
+void testGlIntegration() {
+    GlRig r;
+    r.store.files["feats/Dev.feats"] = cryptFeaturesFile(bytesOf(
+        "<ShaderFeatures><Device name=\"Dev\"><Key>FOG</Key><Value>true</Value><Key>NIGHT</Key><Value>true</Value>"
+        "<Key>RAIN</Key><Value>false</Value></Device></ShaderFeatures>"));
+    r.mgr.reloadShaderFeatures("Dev");  // FOG=0, NIGHT=1, RAIN=2 (no soportada)
+    r.store.put("V.vsh", "V //%include c");
+    r.store.put("c", "//%feature FOG\n//%feature NIGHT\n//%feature RAIN\n//%precompile [FOG], NIGHT, [RAIN]\n");
+    r.store.put("F.fsh", "F");
+    ShaderEntry* s = r.mgr.loadShader("V.vsh", "F.fsh", FeatureSet{});
+    ShaderGL* gl = s ? r.backend.shaderFor(*s) : nullptr;
+    CHECK(gl != nullptr);
+    if (!gl) return;
+    // 4 combinaciones de [FOG] y [RAIN]; RAIN no esta soportada, asi que quedan 2 claves: {NIGHT} (la primera combinacion es la vacia) y {FOG, NIGHT}
+    CHECK(gl->variationCount() == 2);
+    CHECK(gl->variation(0)->key() == setOf({1}) && gl->variation(1)->key() == setOf({0, 1}));
+    CHECK(r.gl.sources.size() == 4);
+    CHECK(contains(r.gl.sources[0], "\n#ifndef NIGHT\n#define NIGHT\n#endif\n\n\n#define MT_VERTEX_SHADER\nV //%feature FOG\n"));
+    CHECK(!contains(r.gl.sources[0], "#define FOG") && !contains(r.gl.sources[0], "#define RAIN"));
+    CHECK(contains(r.gl.sources[2], "#ifndef FOG\n#define FOG\n#endif\n#ifndef NIGHT\n#define NIGHT\n#endif\n"));
+    CHECK(contains(r.gl.sources[3], "\n\n#define MT_FRAGMENT_SHADER\nF"));
+    // todos los objetos volatiles (shader y variaciones) tienen al gestor como handler
+    const VolatileHandler* handler = &r.mgr;
+    CHECK(r.vm.objectCount() == 3);
+    CHECK(gl->volatileObject().handler() == handler && gl->variation(1)->volatileObject().handler() == handler);
+    CHECK(gl->getVariation(setOf({0, 1, 2})) == 1);  // RAIN se cae por no estar soportada
+
+    // contexto perdido: el gestor recrea las variaciones con las mismas claves y sin borrar programas (ya no existen)
+    const std::uint32_t oldProgram = gl->variation(0)->program();
+    r.log.clear();
+    r.vm.invalidateAllObjects();
+    r.vm.handleAllObjects();
+    CHECK(gl->variationCount() == 2);
+    CHECK(gl->variation(0)->key() == setOf({1}) && gl->variation(1)->key() == setOf({0, 1}));
+    CHECK(gl->variation(0)->program() != 0 && gl->variation(0)->program() != oldProgram);
+    CHECK(programDeletes(r.log) == 0);
+    CHECK(r.vm.objectCount() == 3 && r.vm.invalidObjectCount() == 1);  // solo sigue invalido el objeto del shader
+
+    // ClearAllShaderVariations: con contexto vivo si se borran los programas
+    r.log.clear();
+    r.mgr.clearAllShaderVariations();
+    CHECK(gl->variationCount() == 0 && programDeletes(r.log) == 2);
+    CHECK(r.vm.objectCount() == 1);
+    r.mgr.releaseShader(s);
+    CHECK(r.backend.shaderCount() == 0 && r.vm.objectCount() == 0);
+}
+
+void testBackendWithoutManager() {
+    Calls log;
+    FakeLog logger{log};
+    FakeMessages msg{log};
+    MiniGl gl{log};
+    MiniGate gate;
+    MiniCache cache;
+    MiniHasher hasher;
+    MiniHooks hooks;
+    ShaderCaps caps;
+    ShaderGlobals globals;
+    globals.errorVertexSource = "EV";
+    globals.errorFragmentSource = "EF";
+    VolatileManager vm;
+    ShaderBackendGL backend{ShaderServices{gl, logger, gate, msg, cache, hasher, hooks, caps, globals}, vm};
+    ShaderEntry e;
+    backend.applyFeatureSets(e, {FeatureSet{}});  // sin gestor enlazado: no hace nada
+    CHECK(backend.shaderCount() == 0 && backend.shaderFor(e) == nullptr && backend.variationKeys(e).empty());
+    backend.clearVariations(e);
+    std::string vs, fs;
+    backend.errorSources(vs, fs);
+    CHECK(vs == "EV" && fs == "EF");
+}
+
 }  // namespace
 
 void testFeatureVars() {
@@ -698,6 +960,12 @@ int main() {
     testLoadShaderFlow();
     testLoadShaderMissingFiles();
     testReleaseErrors();
+    testReloadClearsFramebufferFetch();
+    testSupportedFeatureSetters();
+    testClearAllAndHandleVolatile();
+    testSourceProvider();
+    testGlIntegration();
+    testBackendWithoutManager();
     if (failures == 0) std::printf("rr3_shader_manager_tests: OK\n");
     return failures == 0 ? 0 : 1;
 }

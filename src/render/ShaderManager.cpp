@@ -381,13 +381,14 @@ std::string ShaderManager::featureName(std::uint32_t id) const {
 void ShaderManager::reloadShaderFeatures(const std::string& deviceName) {
     features_.clear();
     featureNames_.clear();
-    supported_ = FeatureSet{};
+    supported_.words = {};  // el original pone a cero +0x5c..+0x7b; la cabecera (+0x58) no se toca
     s_.log.info("Loading shader features file: " + deviceName + ".feats\n");
 
     const auto raw = s_.files.readFile("feats/" + deviceName + ".feats");
     if (!raw) {
         s_.messages.error(std::string(kLoc) + "146", "Failed to load shader features file!\n");
         updateShaderFeatureVars(true);
+        updateSupportedFeatures();
         return;
     }
     const auto plain = cryptFeaturesFile(*raw);
@@ -419,6 +420,61 @@ void ShaderManager::reloadShaderFeatures(const std::string& deviceName) {
         }
     }
     updateShaderFeatureVars(false);  // el argumento de esta llamada no se ve en el pseudo-C (inferido: false)
+    updateSupportedFeatures();
+}
+
+// Si hay contexto GL pero el driver no admite framebuffer fetch, la feature FRAMEBUFFER_FETCH deja de estar soportada aunque el archivo
+// de features la marque. Usa el id ya resuelto en featureVar (si no estaba declarada es 0xff y se borra ese bit, como en el original).
+void ShaderManager::updateSupportedFeatures() {
+    if (caps_.contextKind == 0 || caps_.framebufferFetch) return;
+    setSupportedFeature(featureVar(kFramebufferFetchVar), false);
+}
+
+// Enciende o apaga el bit de una feature en el conjunto de soportadas.
+void ShaderManager::setSupportedFeature(std::uint32_t id, bool supported) {
+    if (id / 32 >= supported_.words.size()) return;
+    const std::uint32_t bit = 1u << (id & 31);
+    if (supported) {
+        supported_.words[id / 32] |= bit;
+    } else {
+        supported_.words[id / 32] &= ~bit;
+    }
+}
+
+// Borra las variaciones de cada shader registrado (los shaders siguen cargados).
+void ShaderManager::clearAllShaderVariations() {
+    for (auto& [key, shader] : shaders_) s_.backend.clearVariations(*shader);
+}
+
+// Recrea todas las variaciones tras perder el contexto: para cada shader guarda las claves de sus variaciones (en orden), las borra y pide al
+// backend que cree otra vez una por clave. Un shader sin variaciones tambien pasa por ahi (con lista vacia).
+void ShaderManager::handleVolatile() {
+    for (auto& [key, shader] : shaders_) {
+        const std::vector<FeatureSet> keys = s_.backend.variationKeys(*shader);
+        s_.backend.clearVariations(*shader);
+        s_.backend.applyFeatureSets(*shader, keys);
+    }
+}
+
+// Lee y descifra un archivo de shader con la clave del gestor.
+bool ShaderManager::loadSource(const std::string& name, std::string& out) {
+    return loadFileSource(s_.files, s_.inflater, s_.log, s_.scrambleKey, name, out);
+}
+
+// Expande los "//%include" de una fuente leyendo los archivos con este gestor.
+void ShaderManager::expandIncludes(std::string& source) {
+    processIncludes(source, [this](const std::string& name, std::string& out) { return loadSource(name, out); }, s_.log);
+}
+
+// Defines de las features de una variacion: por cada feature declarada (en orden de id) que este en la clave, un bloque
+// "#ifndef NOMBRE\n#define NOMBRE\n#endif\n".
+void ShaderManager::writeFeatureDefines(const FeatureSet& key, std::string& out) const {
+    for (const auto& [id, name] : featureNames_) {
+        if (!hasFeature(key, id)) continue;
+        out += "#ifndef " + name + "\n";
+        out += "#define " + name + "\n";
+        out += "#endif\n";
+    }
 }
 
 // Resuelve el id de cada una de las 190 features conocidas por el motor (kShaderFeatureVarNames) y lo guarda en featureVars_. Con

@@ -1,9 +1,11 @@
-// Pruebas unitarias de rr3::render::ShaderGL (reconstruccion parcial de mtShaderGL, 14.0.1).
+// Pruebas unitarias de rr3::render::ShaderGL (reconstruccion de mtShaderGL y de sus variaciones, 14.0.1).
 //
-// Las secuencias esperadas salen del pseudo-C de Ghidra de mtShaderGL (0x1385324..0x1387268). Prueban que la reconstruccion
-// hace lo que dice el pseudo-C, NO que coincida con el binario en ejecucion (estado TESTED, no VERIFIED).
+// Las secuencias esperadas salen del pseudo-C de Ghidra de mtShaderGL (0x1384134..0x1387444, 0x1388144..0x13890ac) y de mtShader
+// (0x12c3570..0x12c377c). Prueban que la reconstruccion hace lo que dice el pseudo-C, NO que coincida con el binario en ejecucion
+// (estado TESTED, no VERIFIED).
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -153,12 +155,57 @@ struct FakeHasher : IHasher {
     std::string md5Hex(std::string_view a, std::string_view b) override { return std::string(a) + "|" + std::string(b); }
 };
 
+// Caja de uniformes falsa: al destruirse anota el programa y cuantos objetos quedan en el gestor volatil (para comprobar el orden de destruccion).
+struct FakeUniforms : IShaderUniformCache {
+    Calls& log;
+    std::uint32_t program;
+    VolatileManager* vm;
+    FakeUniforms(Calls& l, std::uint32_t p, VolatileManager* m) : log(l), program(p), vm(m) {}
+    ~FakeUniforms() override { log.push_back("uniforms gone " + n(program) + " objects=" + n(vm ? vm->objectCount() : 0)); }
+};
+
 struct FakeHooks : IShaderHooks {
     Calls& log;
+    VolatileManager* vm = nullptr;
+    bool failUniforms = false;
     explicit FakeHooks(Calls& l) : log(l) {}
     void flipPrecision(std::string& s) override { log.push_back("flipPrecision"); s += "#flipped"; }
     int attributeLayoutIndex(std::uint32_t p, int v) override { log.push_back("layout " + n(p) + " " + n(static_cast<unsigned>(v))); return 7; }
-    void resetVariation(int v, int layout) override { log.push_back("resetVariation " + n(static_cast<unsigned>(v)) + " " + n(static_cast<unsigned>(layout))); }
+    std::unique_ptr<IShaderUniformCache> createUniformCache(std::uint32_t p) override {
+        log.push_back("uniforms " + n(p));
+        if (failUniforms) return nullptr;
+        return std::make_unique<FakeUniforms>(log, p, vm);
+    }
+};
+
+// Gestor de shaders falso para las variaciones: archivos en memoria, includes que anaden " lowp" (para ver el orden con la precision) y
+// defines de features "#define F<id>".
+struct FakeSources : IShaderSourceProvider {
+    Calls& log;
+    std::map<std::string, std::string> files{{"vs.glsl", "VS"}, {"ps.glsl", "PS"}};
+    FeatureSet supported;
+    bool forceHigh = false;
+    explicit FakeSources(Calls& l) : log(l) { supported.words.fill(0xffffffffu); }
+    bool loadSource(const std::string& name, std::string& out) override {
+        log.push_back("load " + name);
+        const auto it = files.find(name);
+        if (it == files.end()) return false;
+        out = it->second;
+        return true;
+    }
+    void expandIncludes(std::string& s) override { s += " lowp"; }
+    const FeatureSet& supportedFeatures() const override { return supported; }
+    void writeFeatureDefines(const FeatureSet& key, std::string& out) const override {
+        for (std::uint32_t id = 0; id < 256; ++id) {
+            if (hasFeature(key, id)) out += "#define F" + n(id) + "\n";
+        }
+    }
+    bool forceHighPrecision() const override { return forceHigh; }
+};
+
+struct FakeHandler : VolatileHandler {
+    int calls = 0;
+    void handleVolatile() override { ++calls; }
 };
 
 struct Rig {
@@ -172,8 +219,43 @@ struct Rig {
     FakeHooks hooks{log};
     ShaderCaps caps;
     ShaderGlobals globals;
-    ShaderGL shader{ShaderServices{gl, logger, gate, msg, store, hasher, hooks, caps, globals}, "vs.glsl", "ps.glsl"};
+    VolatileManager vm;
+    FakeSources sources{log};
+    FakeHandler handler;
+    ShaderServices services{gl, logger, gate, msg, store, hasher, hooks, caps, globals};
+    ShaderVariationServices variationServices{vm, sources};
+    ShaderGL shader{services, variationServices, &handler, "vs.glsl", "ps.glsl"};
+    Rig() { hooks.vm = &vm; }
 };
+
+FeatureSet setOf(std::initializer_list<std::uint32_t> ids, std::uint32_t header = 0) {
+    FeatureSet f;
+    f.header = header;
+    for (auto id : ids) f.words[id / 32] |= 1u << (id & 31);
+    return f;
+}
+
+// Primer texto pasado a glShaderSource para ese nombre de shader ("" si no hay).
+std::string sourceOf(const Calls& log, std::uint32_t shader) {
+    const std::string prefix = "shaderSource " + n(shader) + " ";
+    for (const auto& c : log) {
+        if (c.rfind(prefix, 0) == 0) return c.substr(prefix.size());
+    }
+    return "";
+}
+
+int countOf(const Calls& log, const std::string& entry) {
+    int count = 0;
+    for (const auto& c : log) count += c == entry ? 1 : 0;
+    return count;
+}
+
+int indexOf(const Calls& log, const std::string& entry) {
+    for (std::size_t i = 0; i < log.size(); ++i) {
+        if (log[i] == entry) return static_cast<int>(i);
+    }
+    return -1;
+}
 
 const char* kDashes = "E:-----------------------------------------\n";
 
@@ -440,7 +522,7 @@ void testLoadProgramFromSrcNoCache() {
     EXPECT_CALLS(r.log, "prepareDirectory", "createShader 35633", "shaderSource 10 V", "compileShader 10", "getShaderiv 10 35713",
                  "getShaderiv 10 35716", "createShader 35632", "shaderSource 11 F", "compileShader 11", "getShaderiv 11 35713",
                  "getShaderiv 11 35716", "createProgram", "attachShader 12 10", "attachShader 12 11", "linkProgram 12",
-                 "getProgramiv 12 35714", "deleteShader 10", "deleteShader 11", "layout 12 3", "resetVariation 3 7");
+                 "getProgramiv 12 35714", "deleteShader 10", "deleteShader 11", "layout 12 3");  // sin variacion 3: solo se consulta el layout
 }
 
 void testLoadProgramFromSrcStoresAndHitsCache() {
@@ -452,13 +534,13 @@ void testLoadProgramFromSrcStoresAndHitsCache() {
     CHECK(r.shader.loadProgramFromSrc("V", "F", 1) == 12);
     CHECK(r.store.files.count("V|F") == 1);  // la clave es md5(vertice || fragmento)
     CHECK(r.globals.usedKeys.count("V|F") == 1);
-    CHECK(r.log.back() == "resetVariation 1 7");
+    CHECK(r.log.back() == "layout 12 1");
 
     r.log.clear();
     r.gl.binaryLoad = false;
-    CHECK(r.shader.loadProgramFromSrc("V", "F", 1) != 0);  // segunda vez: sale de la cache y no compila
+    CHECK(r.shader.loadProgramFromSrc("V", "F", 1) == 13);  // segunda vez: sale de la cache y no compila
     for (const auto& c : r.log) CHECK(c.rfind("createShader", 0) != 0);
-    CHECK(r.log.back() == "resetVariation 1 7");
+    CHECK(r.log.back() == "layout 13 1");
 }
 
 void testLoadProgramFromSrcFailures() {
@@ -470,7 +552,7 @@ void testLoadProgramFromSrcFailures() {
         bool found = false;
         for (const auto& c : r.log) found = found || c == "msg 767 Failed to load vertex shader!";
         CHECK(found);
-        CHECK(r.log.back() != "resetVariation 0 7");  // no se prepara la variacion si falta un shader
+        for (const auto& c : r.log) CHECK(c.rfind("layout", 0) != 0);  // no se prepara la variacion si falta un shader
     }
     {
         Rig r;
@@ -490,10 +572,352 @@ void testLoadProgramFromSrcFailures() {
         bool found = false;
         for (const auto& c : r.log) found = found || c == "msg 784 Failed to link shading program!";
         CHECK(found);
-        // rareza: aun con fallo de enlace se borran los shaders y se llama a la variacion con el programa 0
-        CHECK(r.log[r.log.size() - 4] == "deleteShader 10");
-        CHECK(r.log.back() == "resetVariation 4 7");
+        // rareza: aun con fallo de enlace se borran los shaders y se prepara la variacion con el programa 0
+        CHECK(r.log[r.log.size() - 3] == "deleteShader 10");
+        CHECK(r.log.back() == "layout 0 4");
     }
+}
+
+// --- constructor, variaciones y defines -----------------------------------------------------------------------------------------
+
+void testConstructor() {
+    Rig r;
+    CHECK(r.vm.objectCount() == 1);  // el objeto volatil del shader (+0xf8)
+    CHECK(r.shader.volatileObject().handler() == &r.handler);
+    CHECK(r.shader.volatileObject().isValid());
+    CHECK(r.shader.vertexName() == "vs.glsl" && r.shader.fragmentName() == "ps.glsl");
+    CHECK(r.shader.variationCount() == 0 && r.shader.variationIndexSize() == 0);
+    CHECK(r.shader.variation(0) == nullptr);
+    {
+        ShaderGL other(r.services, r.variationServices, nullptr, "a", "b");  // 0x13842b0: handler nulo
+        CHECK(r.vm.objectCount() == 2);
+        CHECK(other.volatileObject().handler() == nullptr);
+    }
+    CHECK(r.vm.objectCount() == 1);
+    CHECK(r.log.empty());  // construir no toca GL ni lee archivos
+}
+
+void testVariationKey() {
+    const FeatureSet all = setOf({1, 2, 3, 40});
+    const FeatureSet supported = setOf({1, 3, 5, 40});
+    const FeatureSet key = ShaderGL::variationKey(setOf({1, 2, 40, 70}, 9), all, supported);
+    CHECK(key == setOf({1, 40}, 9));  // pedidas & shader & soportadas, cabecera la pedida
+    // bit 30 de la ultima palabra (feature 254): camino normal
+    FeatureSet near = setOf({254}, 3);
+    CHECK(ShaderGL::variationKey(near, setOf({254}), setOf({254})) == setOf({254}, 3));
+    // bit 31 de la ultima palabra (feature 0xff): clave fija, cabecera 0, aunque haya otras features
+    const FeatureSet unknown = ShaderGL::variationKey(setOf({1, 0xff}, 7), all, supported);
+    FeatureSet want;
+    want.words[7] = 0x80000000u;
+    CHECK(unknown == want);
+    // el orden del indice solo mira las palabras
+    FeatureWordsLess less;
+    CHECK(!less(setOf({1}, 1), setOf({1}, 2)) && !less(setOf({1}, 2), setOf({1}, 1)));
+    CHECK(less(setOf({1}), setOf({2})) && less(setOf({33}), setOf({0, 33})) && less(setOf({33}), setOf({0})));  // manda la palabra 0
+}
+
+const std::string kCommon2 =  // defines comunes con GL 2 y todo apagado + ENABLE_SHADER_FEATURES
+    "#define ANDROID\n\n// Mipmapping stuff\n#define texture2DWithBias( X, Y ) texture2D( X, Y )\n#define ENABLE_SHADER_FEATURES\n";
+
+void testCreateVariations() {
+    Rig r;
+    r.caps.glMajorVersion = 2;  // sin cache de binarios
+    r.sources.files["ps.glsl"] = "PS discard;";
+    r.shader.setFeatures(setOf({1, 2, 3}));
+    r.sources.supported = setOf({1, 3, 5});
+    const int first = r.shader.createVariations({setOf({1, 2}), setOf({3}, 9), setOf({1, 7})});
+    CHECK(first == 0);
+    CHECK(r.shader.variationCount() == 2);  // {1,7} da la misma clave que {1,2}
+    CHECK(countOf(r.log, "load vs.glsl") == 1 && countOf(r.log, "load ps.glsl") == 1);
+    // fuentes finales: comunes + "\n" + defines de la clave + MT_VERTEX_SHADER / MT_FRAGMENT_SHADER + fuente (con includes)
+    CHECK(sourceOf(r.log, 10) == kCommon2 + "\n#define F1\n\n\n#define MT_VERTEX_SHADER\nVS lowp");
+    CHECK(sourceOf(r.log, 11) == kCommon2 + "\n#define F1\n\n\n#define MT_FRAGMENT_SHADER\nPS discard; lowp");
+    CHECK(sourceOf(r.log, 13) == kCommon2 + "\n#define F3\n\n\n#define MT_VERTEX_SHADER\nVS lowp");
+    const ShaderVariationGL* v0 = r.shader.variation(0);
+    const ShaderVariationGL* v1 = r.shader.variation(1);
+    CHECK(v0 && v1);
+    CHECK(v0->program() == 12 && v1->program() == 15);
+    CHECK(v0->key() == setOf({1}) && v1->key() == setOf({3}, 9));
+    CHECK(v0->layoutIndex() == 7 && v0->field18() == 0 && v0->uniforms() != nullptr);
+    CHECK(v0->usesDiscard() && v1->usesDiscard());
+    CHECK(v0->volatileObject().handler() == &r.handler && v0->volatileObject().isValid());
+    CHECK(r.vm.objectCount() == 3);
+    CHECK(r.shader.variationIndexOf(setOf({1})) == 0u && r.shader.variationIndexOf(setOf({3})) == 1u);  // la cabecera no cuenta
+    // la caja de uniformes se crea con el programa final, despues de preparar la variacion
+    CHECK(indexOf(r.log, "layout 12 0") >= 0 && indexOf(r.log, "uniforms 12") == indexOf(r.log, "layout 12 0") + 1);
+    CHECK(indexOf(r.log, "uniforms 15") == indexOf(r.log, "layout 15 1") + 1);
+
+    // segunda llamada: las existentes no se recrean; el resultado es el indice del primer conjunto aunque sea viejo
+    r.log.clear();
+    CHECK(r.shader.createVariations({setOf({3}), setOf({1, 3})}) == 1);
+    CHECK(r.shader.variationCount() == 3);
+    CHECK(r.shader.variation(2)->key() == setOf({1, 3}));
+    CHECK(countOf(r.log, "load vs.glsl") == 1);  // las fuentes se leen en cada llamada
+    CHECK(sourceOf(r.log, 16) == kCommon2 + "\n#define F1\n#define F3\n\n\n#define MT_VERTEX_SHADER\nVS lowp");
+    CHECK(r.shader.createVariations({}) == -1);
+    CHECK(r.shader.variationCount() == 3);
+}
+
+void testCreateVariationsDiscardAndDefines() {
+    Rig r;
+    r.caps.glMajorVersion = 2;
+    r.caps.gamma = true;
+    r.shader.setFeatures(setOf({4}));
+    r.globals.tegraWorkaround = true;  // writeCommonDefines lo recalcula (renderizador nulo -> false)
+    r.shader.createVariations({setOf({4})});
+    const ShaderVariationGL* v = r.shader.variation(0);
+    CHECK(v && !v->usesDiscard());
+    CHECK(!r.globals.tegraWorkaround);
+    CHECK(sourceOf(r.log, 10) == "#define GAMMA\n" + kCommon2 + "\n#define F4\n\n\n#define MT_VERTEX_SHADER\nVS lowp");
+    // "discard" sin ';' no cuenta
+    Rig d;
+    d.caps.glMajorVersion = 2;
+    d.sources.files["ps.glsl"] = "discard ";
+    d.shader.createVariations({setOf({})});
+    CHECK(!d.shader.variation(0)->usesDiscard());
+    Rig e;
+    e.caps.glMajorVersion = 2;
+    e.sources.files["ps.glsl"] = "x;discard;";
+    e.shader.createVariations({setOf({})});
+    CHECK(e.shader.variation(0)->usesDiscard());
+}
+
+// Si falla el programa con features, la misma variacion se rellena con el shader de error (defines comunes + fuentes de error, sin includes).
+void testCreateVariationsErrorShader() {
+    Rig r;
+    r.caps.glMajorVersion = 2;
+    r.globals.errorVertexSource = "EV";
+    r.globals.errorFragmentSource = "EF discard;";
+    r.gl.compileStatus[10] = 0;  // falla el shader de vertices con features
+    CHECK(r.shader.createVariations({setOf({})}) == 0);
+    CHECK(countOf(r.log, "msg 767 Failed to load vertex shader!") == 1);
+    CHECK(sourceOf(r.log, 11) == kCommon2 + "EV");
+    CHECK(sourceOf(r.log, 12) == kCommon2 + "EF discard;");
+    const ShaderVariationGL* v = r.shader.variation(0);
+    CHECK(v && v->program() == 13 && r.shader.variationCount() == 1);
+    CHECK(!v->usesDiscard());  // se mira la fuente con features, no la de error
+    CHECK(indexOf(r.log, "uniforms 13") >= 0 && countOf(r.log, "uniforms 0") == 0);
+
+    // fallo de enlace: se prepara la variacion con 0 y despues con el programa de error
+    Rig l;
+    l.caps.glMajorVersion = 2;
+    l.globals.errorVertexSource = "EV";
+    l.globals.errorFragmentSource = "EF";
+    l.gl.compileResults = {1, 1};  // los dos primeros compilan
+    l.gl.linkStatus = 0;
+    l.shader.createVariations({setOf({})});
+    CHECK(indexOf(l.log, "layout 0 0") >= 0);
+    CHECK(l.shader.variation(0)->program() == 0);  // el enlace sigue fallando tambien con el de error (linkStatus fijo)
+    CHECK(countOf(l.log, "msg 784 Failed to link shading program!") == 2);
+
+    // clave "desconocida": directamente el shader de error, sin intentar las fuentes con features
+    Rig u;
+    u.caps.glMajorVersion = 2;
+    u.globals.errorVertexSource = "EV";
+    u.globals.errorFragmentSource = "EF";
+    CHECK(u.shader.createVariations({setOf({1, 0xff}, 5)}) == 0);
+    CHECK(sourceOf(u.log, 10) == kCommon2 + "EV");
+    FeatureSet want;
+    want.words[7] = 0x80000000u;
+    CHECK(u.shader.variation(0)->key() == want);
+    CHECK(u.shader.variation(0)->program() == 12);
+}
+
+void testCreateVariationsMissingFiles() {
+    {
+        Rig r;
+        r.caps.glMajorVersion = 2;
+        r.globals.errorVertexSource = "EV";
+        r.globals.errorFragmentSource = "EF";
+        r.sources.files.erase("vs.glsl");
+        r.shader.createVariations({setOf({})});
+        CHECK(countOf(r.log, "msg 1179 Failed to load vertex shader file source: vs.glsl\n") == 1);
+        CHECK(countOf(r.log, "load ps.glsl") == 0);  // no se intenta el de fragmentos
+        CHECK(sourceOf(r.log, 10) == kCommon2 + "\n\n\n#define MT_VERTEX_SHADER\nEV lowp");  // las fuentes de error tambien pasan por includes
+        CHECK(sourceOf(r.log, 11) == kCommon2 + "\n\n\n#define MT_FRAGMENT_SHADER\nEF lowp");
+    }
+    {
+        Rig r;
+        r.caps.glMajorVersion = 2;
+        r.globals.errorVertexSource = "EV";
+        r.globals.errorFragmentSource = "EF";
+        r.sources.files.erase("ps.glsl");
+        r.shader.createVariations({setOf({})});
+        CHECK(countOf(r.log, "msg 1184 Failed to load fragment shader file source: ps.glsl\n") == 1);
+        CHECK(sourceOf(r.log, 10) == kCommon2 + "\n\n\n#define MT_VERTEX_SHADER\nEV lowp");  // tambien se sustituye la de vertices
+    }
+}
+
+void testCreateVariationsHighPrecision() {
+    Rig r;
+    r.caps.glMajorVersion = 2;
+    r.sources.forceHigh = true;
+    r.sources.files["vs.glsl"] = "mediump x";
+    r.shader.createVariations({setOf({})});
+    CHECK(sourceOf(r.log, 10) == kCommon2 + "\n\n\n#define MT_VERTEX_SHADER\nhighp x highp");  // despues de los includes
+    CHECK(sourceOf(r.log, 11) == kCommon2 + "\n\n\n#define MT_FRAGMENT_SHADER\nPS highp");
+}
+
+void testGetVariation() {
+    Rig r;
+    r.caps.glMajorVersion = 2;
+    r.shader.setFeatures(setOf({1, 2}));
+    CHECK(r.shader.getVariation(setOf({1})) == 0);
+    CHECK(countOf(r.log, "load vs.glsl") == 1);
+    r.log.clear();
+    CHECK(r.shader.getVariation(setOf({1})) == 0);
+    CHECK(r.shader.getVariation(setOf({1, 9})) == 0);  // 9 no la nombra el shader
+    CHECK(r.shader.getVariation(setOf({1}, 5)) == 0);  // la cabecera no cuenta en el indice
+    CHECK(r.log.empty());
+    CHECK(r.shader.getVariation(setOf({2}, 6)) == 1);
+    CHECK(r.shader.variation(1)->key() == setOf({2}, 6));
+    r.sources.supported = setOf({1});
+    CHECK(r.shader.getVariation(setOf({2})) == 2);  // 2 ya no esta soportada: clave vacia, variacion nueva
+    CHECK(r.shader.variation(2)->key() == setOf({}));
+    CHECK(r.shader.getVariation(setOf({0xff})) == 3);
+    CHECK(r.shader.getVariation(setOf({0xff, 1})) == 3);
+    CHECK(r.shader.variationCount() == 4);
+}
+
+void testClearVariationsAndDestructor() {
+    Rig r;
+    r.caps.glMajorVersion = 2;
+    r.shader.setFeatures(setOf({1}));
+    r.shader.createVariations({setOf({}), setOf({1})});
+    CHECK(r.vm.objectCount() == 3);
+    r.log.clear();
+    r.shader.clearVariations();
+    // en orden; cada variacion borra su programa, se da de baja del gestor volatil y despues pierde su caja de uniformes
+    EXPECT_CALLS(r.log, "deleteProgram 12", "uniforms gone 12 objects=2", "deleteProgram 15", "uniforms gone 15 objects=1");
+    CHECK(r.shader.variationCount() == 0 && r.shader.variationIndexSize() == 0);
+    CHECK(r.vm.objectCount() == 1);
+    CHECK(r.shader.getVariation(setOf({1})) == 0);  // se puede volver a crear desde cero
+
+    // tras perder el contexto los programas ya no existen: no se borran
+    r.vm.invalidateAllObjects();
+    r.log.clear();
+    r.shader.clearVariations();
+    EXPECT_CALLS(r.log, "uniforms gone 18 objects=1");
+
+    // destructor: primero el objeto volatil del shader y despues las variaciones en orden
+    Rig d;
+    d.caps.glMajorVersion = 2;
+    {
+        ShaderGL s(d.services, d.variationServices, &d.handler, "vs.glsl", "ps.glsl");
+        s.setFeatures(setOf({1}));
+        s.createVariations({setOf({}), setOf({1})});
+        CHECK(d.vm.objectCount() == 4);
+        d.log.clear();
+    }
+    EXPECT_CALLS(d.log, "deleteProgram 12", "uniforms gone 12 objects=2", "deleteProgram 15", "uniforms gone 15 objects=1");
+}
+
+void testVariationUniforms() {
+    Rig r;
+    ShaderVariationGL v(r.gl, r.hooks, r.vm, &r.handler);
+    CHECK(v.program() == 0 && v.layoutIndex() == -1 && v.field18() == 0 && !v.usesDiscard() && v.uniforms() == nullptr);
+    CHECK(v.volatileObject().handler() == &r.handler);
+    CHECK(v.createUniforms(5) && v.uniforms() != nullptr);
+    r.hooks.failUniforms = true;
+    CHECK(!v.createUniforms(6) && v.uniforms() == nullptr);
+    CHECK(countOf(r.log, "uniforms gone 5 objects=2") == 1);  // la caja anterior se libera (el original la pierde)
+}
+
+void testErrorShader() {
+    Rig r;
+    r.globals.errorVertexSource = "EV";
+    r.globals.errorFragmentSource = "EF";
+    std::string vs = "x", fs = "y";
+    r.shader.getErrorShader(vs, fs);
+    CHECK(vs == "EV" && fs == "EF");
+}
+
+void testReplaceAndPrecision() {
+    std::string s = "baa";
+    replaceAllFrom(s, "ba", "b");
+    CHECK(s == "ba");  // busca desde pos + 1: el "ba" que se forma en la posicion 0 no se vuelve a sustituir
+    s = "mediump lowp mediump";
+    replaceAllFrom(s, "mediump", "highp");
+    CHECK(s == "highp lowp highp");
+    s = "aXbXc";
+    replaceAllFrom(s, "X", "");
+    CHECK(s == "abc");
+    s = "abc";
+    replaceAllFrom(s, "", "Z");
+    CHECK(s == "abc");
+    s = "abc";
+    replaceAllFrom(s, "zz", "Z");
+    CHECK(s == "abc");
+    s = "precision mediump float; lowp vec4 c; highp x";
+    forceHighPrecision(s);
+    CHECK(s == "precision highp float; highp vec4 c; highp x");
+}
+
+void testCommonDefines() {
+    ShaderCaps caps;
+    ShaderGlobals g;
+    g.tegraWorkaround = true;
+    std::string out;
+    writeCommonDefines(caps, g, out);
+    CHECK(out == "#define MT_GL_ES_3\n#define ANDROID\n\n// Mipmapping stuff\n#define texture2DWithBias( X, Y ) texture2D( X, Y )\n");
+    CHECK(!g.tegraWorkaround && !g.mipMapBiasUniformActive);
+
+    caps.glMajorVersion = 2;
+    caps.gamma = caps.tonemap = true;
+    caps.carShaderFlags = 0x10c;
+    caps.renderer = "NVIDIA Tegra 3";
+    out.clear();
+    writeCommonDefines(caps, g, out);
+    CHECK(out == "#define GAMMA\n#define TONEMAP\n#define ANDROID\n#define DONT_USE_CAR_REFLECTION\n#define DONT_USE_CAR_SPECULAR\n"
+                 "#define PF_DONT_USE_CURRENT_COLOR\n#define TEGRA 1 \n\n// Mipmapping stuff\n#define texture2DWithBias( X, Y ) texture2D( X, Y )\n");
+    CHECK(g.tegraWorkaround);
+
+    const auto defines = [&](std::uint32_t flags) {
+        ShaderCaps c;
+        c.carShaderFlags = flags;
+        ShaderGlobals gg;
+        std::string o;
+        writeCommonDefines(c, gg, o);
+        return o;
+    };
+    CHECK(defines(0x8).find("REFLECTION") != std::string::npos && defines(0x8).find("SPECULAR") == std::string::npos);
+    CHECK(defines(0x4).find("SPECULAR") != std::string::npos && defines(0x4).find("REFLECTION") == std::string::npos);
+    CHECK(defines(0x100).find("PF_DONT_USE_CURRENT_COLOR") != std::string::npos);
+    CHECK(defines(0x2f3) == defines(0));  // otros bits no cuentan
+
+    const auto tegra = [&](const char* renderer, bool& flag) {
+        ShaderCaps c;
+        c.renderer = std::string(renderer);
+        ShaderGlobals gg;
+        std::string o;
+        writeCommonDefines(c, gg, o);
+        flag = gg.tegraWorkaround;
+        return o.find("#define TEGRA 1 \n") != std::string::npos;
+    };
+    bool flag = false;
+    CHECK(tegra("lowercase tegra k1", flag) && flag);
+    CHECK(!tegra("Adreno (TM) 640", flag) && !flag);
+    CHECK(!tegra("TEGRA", flag) && !flag);  // solo "Tegra" y "tegra"
+
+    caps = ShaderCaps{};
+    caps.mipMapBiasUniform = true;
+    caps.mipMapBias = -1.0f;  // no se usa con el uniforme
+    out.clear();
+    writeCommonDefines(caps, g, out);
+    CHECK(out == "#define MT_GL_ES_3\n#define ANDROID\n\n// Mipmapping stuff\nuniform highp float u_MipMapBias;\n"
+                 "#define texture2DWithBias( X, Y ) texture2D( X, Y, u_MipMapBias )\n\n");
+    CHECK(g.mipMapBiasUniformActive);
+
+    caps = ShaderCaps{};
+    caps.mipMapBias = -0.5f;
+    out.clear();
+    writeCommonDefines(caps, g, out);
+    CHECK(!g.mipMapBiasUniformActive);
+    CHECK(out.substr(out.find("#define texture2DWithBias")) == "#define texture2DWithBias( X, Y ) texture2D( X, Y, -0.500000 )\n");
+    caps.mipMapBias = 1.0f;
+    out.clear();
+    writeCommonDefines(caps, g, out);
+    CHECK(out.substr(out.find("#define texture2DWithBias")) == "#define texture2DWithBias( X, Y ) texture2D( X, Y, 1.00000 )\n");
 }
 
 }  // namespace
@@ -522,6 +946,19 @@ int main() {
     testLoadProgramFromSrcNoCache();
     testLoadProgramFromSrcStoresAndHitsCache();
     testLoadProgramFromSrcFailures();
+    testConstructor();
+    testVariationKey();
+    testCreateVariations();
+    testCreateVariationsDiscardAndDefines();
+    testCreateVariationsErrorShader();
+    testCreateVariationsMissingFiles();
+    testCreateVariationsHighPrecision();
+    testGetVariation();
+    testClearVariationsAndDestructor();
+    testVariationUniforms();
+    testErrorShader();
+    testReplaceAndPrecision();
+    testCommonDefines();
     if (failures == 0) std::printf("rr3_shader_tests: OK\n");
     return failures == 0 ? 0 : 1;
 }

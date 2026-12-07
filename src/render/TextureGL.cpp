@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdarg>
+#include <cstdio>
 #include <vector>
 
 namespace rr3::render {
@@ -13,6 +15,21 @@ constexpr const char* kLoc858 = "mtTextureGL.cpp:858";
 constexpr const char* kLoc912 = "mtTextureGL.cpp:912";
 constexpr const char* kLoc309 = "mtTextureGL.cpp:309";
 constexpr const char* kLoc983 = "mtTextureGL.cpp:983";
+constexpr const char* kLoc627 = "mtTextureGL.cpp:627";
+constexpr const char* kLoc658 = "mtTextureGL.cpp:658";
+
+constexpr gl::Enum kPvrtcFirst = 0x8C00;  // GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG; 0x8C00..0x8C03 son los cuatro PVRTC
+constexpr gl::Enum kPvrtc2bpp = 0x8C01;   // con el bit 1 quitado: 0x8C01 (RGB) y 0x8C03 (RGBA) son los de 2 bpp
+
+// Formatea un texto al estilo printf (los mensajes del original llevan argumentos %d).
+std::string formatText(const char* f, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(buf, sizeof(buf), f, ap);
+    va_end(ap);
+    return buf;
+}
 
 int halveClamped(int v) {  // (int)v >> 1; if (< 2) = 1  ==  max(1, v >> 1)
     return std::max(1, v >> 1);
@@ -72,8 +89,10 @@ int maxMipLevelIndex(int width, int height) {
 
 // ---------------------------------------------------------------------------------------------------- vida del objeto
 
-// Crea una textura vacia sin nombre GL; las dimensiones empiezan en 100x100 como en el constructor original.
-TextureGL::TextureGL(const TextureServices& services) : s_(services) {}
+// Crea una textura 2D vacia sin nombre GL (las dimensiones empiezan en 100x100 como en mtTexture::mtTexture) y la registra en el gestor
+// de objetos volatiles con su handler, que es quien la recreara si se pierde el contexto.
+TextureGL::TextureGL(const TextureServices& services, VolatileHandler* handler)
+    : s_(services), volatile_(services.volatileManager, handler) {}
 
 // Al destruirse libera la textura GL si era propia.
 TextureGL::~TextureGL() { releaseGlName(); }
@@ -85,13 +104,11 @@ void TextureGL::setDataBytes(int bytes) {
 }
 
 // Libera el nombre GL y pone a cero los contadores. glDeleteTextures solo se llama si la textura es nuestra: no la de error
-// compartida, ni una adoptada como textura de error, ni sin contexto GL, y solo si el indice volatil es negativo (no esta
-// registrada en el gestor de objetos volatiles, que la borraria el).
+// compartida, ni una adoptada como textura de error, ni sin contexto GL, y solo si la palabra volatil es negativa (bit 31 puesto: el
+// contexto no se ha perdido; si se perdio, el nombre ya no existe).
 void TextureGL::releaseGlName() {
-    // Solo se borra la textura GL si es nuestra: ni la de error compartida, ni una adoptada como "error", ni sin contexto,
-    // y solo cuando el indice volatil es negativo (valor inicial 0x80000000).
     if (glName_ != 0 && static_cast<int>(glName_) != s_.globals.errorTextureName && !isErrorTexture_ &&
-        s_.globals.contextKind != 0 && volatileIndex_ < 0) {
+        s_.globals.contextKind != 0 && static_cast<std::int32_t>(volatile_.word()) < 0) {
         s_.render.deleteTextures(1, &glName_);
     }
     glName_ = 0;
@@ -376,6 +393,96 @@ bool TextureGL::generateMipmaps() {
         if (largest != 0) maxMipLevel_ = static_cast<int>(std::bit_width(static_cast<std::uint32_t>(largest)));
     }
     return error == gl::kNoError;
+}
+
+// Crea la textura desde un PVR o un DDS en memoria. Sin contexto GL se da por buena sin hacer nada. El lector fija tamano, niveles,
+// caras y formato; los cubos con mipmaps se quedan solo con el nivel 0 (con un aviso) y, si se piden, se omiten los primeros niveles
+// (sin bajar del ultimo) dividiendo el tamano. Despues reserva un nombre, aplica filtro lineal, limita GL_TEXTURE_MAX_LEVEL a 3 y, en
+// los PVR que no son potencia de dos, CLAMP. Sube cada cara y nivel: sin comprimir con glTexImage2D, comprimidos con
+// glCompressedTexImage2D si el dispositivo los admite y, si no, solo los PVRTC se descomprimen por software a RGBA8; cualquier otro
+// formato comprimido no soportado, o un nivel al que le faltan datos, da un mensaje y salta a la cara siguiente. Al final apunta los
+// bytes subidos.
+bool TextureGL::loadFromData(TextureDataFormat kind, const std::uint8_t* data, std::uint32_t size, int mipSkip) {
+    if (s_.globals.contextKind == 0) return true;
+    TextureReader reader;
+    if (!reader.parse(s_.messages, static_cast<int>(kind), data, size)) return false;
+
+    const std::uint32_t fileW = reader.width();
+    const std::uint32_t fileH = reader.height();
+    width_ = storageWidth_ = static_cast<int>(fileW);
+    height_ = storageHeight_ = static_cast<int>(fileH);
+    maxMipLevel_ = static_cast<int>(reader.mipCount()) - 1;
+    format_ = reader.format();
+    isCube_ = 1 < reader.faces();
+    faces_ = isCube_ ? 6 : 1;
+    target_ = isCube_ ? TextureTarget::CubeMap : TextureTarget::Texture2D;
+    glTarget_ = isCube_ ? gl::kTextureCubeMap : gl::kTexture2D;
+
+    const bool supported = s_.formats.isSupported(format_);
+    const gl::Enum internalFormat = s_.formats.glInternalFormat(format_);
+    const gl::Enum dataFormat = s_.formats.glDataFormat(format_);
+    const gl::Enum dataType = s_.formats.glDataType(format_);
+    const bool compressed = s_.formats.isCompressed(format_);
+
+    if (isCube_ && 0 < maxMipLevel_) {
+        if (s_.log != nullptr) {
+            s_.log->printWarning(
+                "Cubemap texture contains mip levels. These aren't properly supported on some devices/firmwares.\n");
+        }
+        maxMipLevel_ = 0;
+    }
+    mipSkip_ = 0;
+    if (0 < mipSkip && 0 < maxMipLevel_) {
+        const int skip = std::min(mipSkip, maxMipLevel_);
+        width_ = storageWidth_ = std::max(storageWidth_ >> skip, 1);  // desplazamiento con signo y maximo con 1 (NEON en el original)
+        height_ = storageHeight_ = std::max(storageHeight_ >> skip, 1);
+        maxMipLevel_ -= skip;
+        mipSkip_ = skip;
+    }
+
+    s_.gl.pixelStorei(gl::kUnpackAlignment, 1);
+    glName_ = allocateName();
+    isErrorTexture_ = false;
+    s_.render.bindTexture(target_, glName_);
+    setLinearFilter(true);         // ranura virtual +0x40
+    setTextureMipmapMaxLevel(3);   // ranura virtual +0x38 (inferido por el orden de la vtable)
+    if (static_cast<std::uint32_t>(reader.kind()) < 2 && !(isPowerOfTwo(fileW) && isPowerOfTwo(fileH))) setClamp();  // +0x58
+
+    int totalBytes = 0;
+    std::vector<std::uint8_t> decoded;  // buffer RGBA8 del respaldo PVRTC; se reserva una vez con el tamano del primer nivel
+    for (int face = 0; face < faces_; ++face) {
+        const gl::Enum target = isCube_ ? gl::kTextureCubeMapPositiveX + static_cast<gl::Enum>(face) : glTarget_;
+        for (int level = 0; level <= maxMipLevel_; ++level) {
+            const std::uint8_t* pixels = nullptr;
+            std::uint32_t bytes = 0, w = 0, h = 0;
+            if (!reader.mipData(static_cast<std::uint32_t>(face), static_cast<std::uint32_t>(level + mipSkip_), &pixels, &bytes, &w,
+                                &h)) {
+                s_.messages.error(kLoc627, formatText("Not enough data in texture for mip level %d!", level + mipSkip_));
+                break;
+            }
+            const int iw = static_cast<int>(w), ih = static_cast<int>(h);
+            if (!compressed) {
+                s_.gl.texImage2D(target, level, internalFormat, iw, ih, 0, dataFormat, dataType, pixels);
+                totalBytes += static_cast<int>(bytes);
+            } else if (supported) {
+                s_.gl.compressedTexImage2D(target, level, internalFormat, iw, ih, 0, bytes, pixels);
+                totalBytes += static_cast<int>(bytes);
+            } else if ((internalFormat & 0xfffffffcu) != kPvrtcFirst) {
+                s_.messages.error(kLoc658, formatText("Compressed format %d not supported! Software decompression not implemented!",
+                                                      static_cast<int>(format_)));
+                break;
+            } else {
+                if (decoded.empty()) decoded.resize(static_cast<std::size_t>(w) * h * 4u);
+                if (s_.pvrtc != nullptr) {
+                    s_.pvrtc->decompress(pixels, (internalFormat & 0xfffffffdu) == kPvrtc2bpp, iw, ih, true, decoded.data());
+                }
+                s_.gl.texImage2D(target, level, gl::kRgba, iw, ih, 0, gl::kRgba, gl::kUnsignedByte, decoded.data());
+                totalBytes += iw * ih * 4;
+            }
+        }
+    }
+    setDataBytes(totalBytes);
+    return true;
 }
 
 // Crea una textura a partir de una imagen TGA en memoria: la decodifica, sube los pixeles como RGBA o RGB segun los canales y aplica

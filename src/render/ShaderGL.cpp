@@ -1,6 +1,7 @@
-// Reconstruccion parcial de mtShaderGL (ver include/rr3/render/ShaderGL.hpp para fuentes, alcance y limites).
+// Reconstruccion de mtShaderGL y de sus variaciones (ver include/rr3/render/ShaderGL.hpp para fuentes, alcance y limites).
 #include "rr3/render/ShaderGL.hpp"
 
+#include <sstream>
 #include <utility>
 
 namespace rr3::render {
@@ -9,10 +10,12 @@ namespace {
 
 constexpr const char* kDashes = "-----------------------------------------\n";
 
-// Ubicaciones que el original pasa a ShowMessageWithCancelId (lineas 767, 775 y 784 de mtShaderGL.cpp).
+// Ubicaciones que el original pasa a ShowMessageWithCancelId (lineas de mtShaderGL.cpp).
 constexpr const char* kLocVertex = "E:\\dev\\builds\\r3_update_a\\source\\src\\mt3D\\OpenGL\\PP\\mtShaderGL.cpp:767";
 constexpr const char* kLocFragment = "E:\\dev\\builds\\r3_update_a\\source\\src\\mt3D\\OpenGL\\PP\\mtShaderGL.cpp:775";
 constexpr const char* kLocLink = "E:\\dev\\builds\\r3_update_a\\source\\src\\mt3D\\OpenGL\\PP\\mtShaderGL.cpp:784";
+constexpr const char* kLocVertexFile = "E:\\dev\\builds\\r3_update_a\\source\\src\\mt3D\\OpenGL\\PP\\mtShaderGL.cpp:1179";
+constexpr const char* kLocFragmentFile = "E:\\dev\\builds\\r3_update_a\\source\\src\\mt3D\\OpenGL\\PP\\mtShaderGL.cpp:1184";
 
 }  // namespace
 
@@ -35,9 +38,190 @@ void printSourceWithLineNumbers(IShaderLog& log, const std::string& source, bool
     }
 }
 
-// Crea el objeto de un shader identificado por dos nombres (vertice y fragmento, solo para los mensajes).
-ShaderGL::ShaderGL(const ShaderServices& services, std::string nameA, std::string nameB)
-    : s_(services), nameA_(std::move(nameA)), nameB_(std::move(nameB)) {}
+// Sustituye todas las apariciones de `from` por `to`, buscando la siguiente desde la posicion siguiente a la del hallazgo anterior.
+void replaceAllFrom(std::string& text, std::string_view from, std::string_view to) {
+    if (from.empty()) return;  // el original entraria en un bucle sin fin
+    std::size_t pos = text.find(from);
+    while (pos != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        if (text.size() <= pos) return;
+        pos = text.find(from, pos + 1);
+    }
+}
+
+// Sube a "highp" toda precision media o baja de un shader (lo pide el gestor de shaders con su bandera +0x8c).
+void forceHighPrecision(std::string& source) {
+    replaceAllFrom(source, "mediump", "highp");
+    replaceAllFrom(source, "lowp", "highp");
+}
+
+// Defines que comparten todas las variaciones: version de GL, ajustes de imagen, plataforma, banderas del coche, GPU Tegra (que ademas activa
+// el reintento con precision invertida) y como se aplica el sesgo de mipmaps (uniforme, constante o ninguno).
+void writeCommonDefines(const ShaderCaps& caps, ShaderGlobals& globals, std::string& out) {
+    if (caps.glMajorVersion > 2) out += "#define MT_GL_ES_3\n";
+    if (caps.gamma) out += "#define GAMMA\n";
+    if (caps.tonemap) out += "#define TONEMAP\n";
+    out += "#define ANDROID\n";
+    if ((caps.carShaderFlags >> 3) & 1u) out += "#define DONT_USE_CAR_REFLECTION\n";
+    if ((caps.carShaderFlags >> 2) & 1u) out += "#define DONT_USE_CAR_SPECULAR\n";
+    if ((caps.carShaderFlags >> 8) & 1u) out += "#define PF_DONT_USE_CURRENT_COLOR\n";
+    if (!caps.renderer) {
+        globals.tegraWorkaround = false;
+    } else {
+        // strstr con "Tegra" y, si no esta, con "tegra"
+        globals.tegraWorkaround = caps.renderer->find("Tegra") != std::string::npos || caps.renderer->find("tegra") != std::string::npos;
+        if (globals.tegraWorkaround) out += "#define TEGRA 1 \n";
+    }
+    out += "\n// Mipmapping stuff\n";
+    globals.mipMapBiasUniformActive = caps.mipMapBiasUniform;
+    if (caps.mipMapBiasUniform) {
+        out += "uniform highp float u_MipMapBias;\n";
+        out += "#define texture2DWithBias( X, Y ) texture2D( X, Y, u_MipMapBias )\n\n";
+    } else if (caps.mipMapBias == 0.0f) {
+        out += "#define texture2DWithBias( X, Y ) texture2D( X, Y )\n";
+    } else {
+        std::ostringstream bias;
+        bias << std::showpoint << caps.mipMapBias;  // el original activa showpoint (0x400) en el ostream y escribe el float
+        out += "#define texture2DWithBias( X, Y ) texture2D( X, Y, " + bias.str() + " )\n";
+    }
+}
+
+// --- variacion ---------------------------------------------------------------------------------------------------------------------
+
+// Crea una variacion vacia (sin programa, layout -1) y registra su objeto volatil con el handler del shader.
+ShaderVariationGL::ShaderVariationGL(IShaderGlApi& gl, IShaderHooks& hooks, VolatileManager& manager, VolatileHandler* handler)
+    : gl_(gl), hooks_(hooks), volatile_(manager, handler) {}
+
+// Borra el programa GL solo si el contexto no se ha perdido (tras perderlo el nombre ya no existe); el original no mira si es 0.
+ShaderVariationGL::~ShaderVariationGL() {
+    if (volatile_.isValid()) gl_.deleteProgram(program_);
+    program_ = 0;
+}
+
+// Crea la caja de uniformes del programa. Si ya habia una, el original la pierde sin borrarla; aqui se libera.
+bool ShaderVariationGL::createUniforms(std::uint32_t program) {
+    uniforms_ = hooks_.createUniformCache(program);
+    return uniforms_ != nullptr;
+}
+
+// --- shader ------------------------------------------------------------------------------------------------------------------------
+
+// Crea el shader de una pareja de archivos (vertices, fragmentos), sin variaciones, y lo registra como objeto volatil.
+ShaderGL::ShaderGL(const ShaderServices& services, const ShaderVariationServices& variations, VolatileHandler* handler, std::string vertexName,
+                   std::string fragmentName)
+    : s_(services), v_(variations), vertexName_(std::move(vertexName)), fragmentName_(std::move(fragmentName)) {
+    volatile_.emplace(variations.volatileManager, handler);
+}
+
+// Como 0x1384208: primero se da de baja el objeto volatil del shader y despues la base (0x12c3634) borra las variaciones en orden (cada una
+// borra su programa si el contexto sigue vivo).
+ShaderGL::~ShaderGL() {
+    volatile_.reset();
+    clearVariations();
+}
+
+// Variacion de ese indice o nullptr si no existe.
+ShaderVariationGL* ShaderGL::variation(std::size_t index) const { return index < variations_.size() ? variations_[index].get() : nullptr; }
+
+// Indice guardado para esa clave (comparando solo las palabras) o nullopt si no hay entrada.
+std::optional<std::uint32_t> ShaderGL::variationIndexOf(const FeatureSet& key) const {
+    const auto it = variationIndex_.find(key);
+    if (it == variationIndex_.end()) return std::nullopt;
+    return it->second;
+}
+
+// Clave de la variacion: las features pedidas que el shader nombra y el dispositivo soporta; la feature "desconocida" fuerza su propia clave.
+FeatureSet ShaderGL::variationKey(const FeatureSet& requested, const FeatureSet& shaderFeatures, const FeatureSet& supported) {
+    FeatureSet key;
+    if (static_cast<std::int32_t>(requested.words[7]) < 0) {
+        key.words[7] = 0x80000000u;
+        return key;
+    }
+    key.header = requested.header;
+    for (std::size_t i = 0; i < key.words.size(); ++i) key.words[i] = shaderFeatures.words[i] & requested.words[i] & supported.words[i];
+    return key;
+}
+
+// Busca la variacion de un conjunto de features y, si no existe todavia, la crea.
+int ShaderGL::getVariation(const FeatureSet& requested) {
+    const FeatureSet key = variationKey(requested, features_, v_.sources.supportedFeatures());
+    const auto it = variationIndex_.find(key);
+    if (it != variationIndex_.end() && it->second != kNoVariation) return static_cast<int>(it->second);
+    return createVariations({key});
+}
+
+// Crea las variaciones que falten. Para cada una monta las fuentes finales (defines comunes + defines de sus features + MT_VERTEX_SHADER o
+// MT_FRAGMENT_SHADER + fuente), las compila y enlaza en su hueco del vector; si la clave es la "desconocida" o falla el programa, usa el
+// shader de error con los defines comunes. Anota si el fragmento usa "discard;".
+int ShaderGL::createVariations(const std::vector<FeatureSet>& sets) {
+    std::string vertexSource;
+    std::string fragmentSource;
+    if (!v_.sources.loadSource(vertexName_, vertexSource)) {
+        s_.messages.error(kLocVertexFile, "Failed to load vertex shader file source: " + vertexName_ + "\n");
+        getErrorShader(vertexSource, fragmentSource);
+    } else if (!v_.sources.loadSource(fragmentName_, fragmentSource)) {
+        s_.messages.error(kLocFragmentFile, "Failed to load fragment shader file source: " + fragmentName_ + "\n");
+        getErrorShader(vertexSource, fragmentSource);
+    }
+    v_.sources.expandIncludes(vertexSource);
+    v_.sources.expandIncludes(fragmentSource);
+    if (v_.sources.forceHighPrecision()) {
+        forceHighPrecision(vertexSource);
+        forceHighPrecision(fragmentSource);
+    }
+    std::string common;
+    writeCommonDefines(s_.caps, s_.globals, common);
+    common += "#define ENABLE_SHADER_FEATURES\n";
+
+    int first = -1;
+    for (const FeatureSet& set : sets) {
+        const FeatureSet key = variationKey(set, features_, v_.sources.supportedFeatures());
+        int index;
+        const auto it = variationIndex_.find(key);
+        if (it != variationIndex_.end() && it->second != kNoVariation) {
+            index = static_cast<int>(it->second);
+        } else {
+            std::string featureDefines;
+            v_.sources.writeFeatureDefines(key, featureDefines);
+            const std::string vertexFull = common + "\n" + featureDefines + "\n\n#define MT_VERTEX_SHADER\n" + vertexSource;
+            const std::string fragmentFull = common + "\n" + featureDefines + "\n\n#define MT_FRAGMENT_SHADER\n" + fragmentSource;
+
+            variations_.push_back(std::make_unique<ShaderVariationGL>(s_.gl, s_.hooks, v_.volatileManager, volatile_->handler()));
+            ShaderVariationGL& created = *variations_.back();
+            index = static_cast<int>(variations_.size()) - 1;
+            variationIndex_[key] = static_cast<std::uint32_t>(index);
+
+            std::uint32_t program = 0;
+            bool useErrorShader = static_cast<std::int32_t>(key.words[7]) < 0;
+            if (!useErrorShader) {
+                program = loadProgramFromSrc(vertexFull, fragmentFull, index);
+                useErrorShader = program == 0;
+            }
+            if (useErrorShader) {
+                program = loadProgramFromSrc(common + s_.globals.errorVertexSource, common + s_.globals.errorFragmentSource, index);
+            }
+            variations_[static_cast<std::size_t>(index)]->createUniforms(program);  // slot +0x10
+            created.key_ = key;
+            created.program_ = program;
+            created.usesDiscard_ = fragmentFull.find("discard;") != std::string::npos;  // se mira la fuente con features, no la de error
+        }
+        if (first == -1) first = index;
+    }
+    return first;
+}
+
+// Destruye todas las variaciones en orden (cada una borra su programa si el contexto sigue vivo) y vacia el indice de claves.
+void ShaderGL::clearVariations() {
+    for (auto& v : variations_) v.reset();
+    variations_.clear();
+    variationIndex_.clear();
+}
+
+// Fuentes del shader de error (dos cadenas globales).
+void ShaderGL::getErrorShader(std::string& vertex, std::string& fragment) const {
+    vertex = s_.globals.errorVertexSource;
+    fragment = s_.globals.errorFragmentSource;
+}
 
 // Decide si los binarios de programa se guardan/cargan con las funciones del nucleo de OpenGL (ES 3 o bandera equivalente) o con la
 // extension OES, que es lo que usa el original en GL ES 2.
@@ -58,7 +242,7 @@ void ShaderGL::printShaderInfoLog(const std::string& source, std::uint32_t shade
         printSourceWithLineNumbers(s_.log, source, asError);
         print(kDashes);
         const std::string infoLog = s_.gl.getShaderInfoLog(shader, length);
-        print("Shader " + nameA_ + "  " + nameB_ + " compile info:\n" + infoLog + "\n");
+        print("Shader " + vertexName_ + "  " + fragmentName_ + " compile info:\n" + infoLog + "\n");
     }
     s_.gate.add(asError);
 }
@@ -84,14 +268,14 @@ std::uint32_t ShaderGL::compileShader(gl::Enum type, const std::string& source) 
         s_.gl.getShaderiv(shader, gl::kInfoLogLength, &length);
         if (length < 2) {
             if (!s_.gate.isBlocked(true)) {
-                s_.log.error("Shader " + nameA_ + " / " + nameB_ + " failed to compile: no log exists.");
+                s_.log.error("Shader " + vertexName_ + " / " + fragmentName_ + " failed to compile: no log exists.");
             }
         } else if (!s_.gate.isBlocked(true)) {
             s_.log.error(kDashes);
             printSourceWithLineNumbers(s_.log, source, true);  // siempre la fuente original, tambien tras el reintento de Tegra
             s_.log.error(kDashes);
             const std::string infoLog = s_.gl.getShaderInfoLog(shader, length);
-            s_.log.error("Shader " + nameA_ + "  " + nameB_ + " compile info:\n" + infoLog + "\n");
+            s_.log.error("Shader " + vertexName_ + "  " + fragmentName_ + " compile info:\n" + infoLog + "\n");
         }
         s_.gate.add(true);
 
@@ -151,7 +335,7 @@ std::uint32_t ShaderGL::loadProgram(std::uint32_t vertexShader, std::uint32_t fr
 }
 
 // Obtiene un programa listo para usar a partir del codigo fuente: lo busca en la cache de binarios (clave = MD5 de ambas fuentes) y,
-// si no esta, compila, enlaza y lo guarda en la cache. Despues reinicia la variacion indicada del shader.
+// si no esta, compila, enlaza y lo guarda en la cache. Despues prepara la variacion indicada del shader.
 std::uint32_t ShaderGL::loadProgramFromSrc(const std::string& vertexSource, const std::string& fragmentSource, int variationIndex) {
     std::string key;
     std::uint32_t program = 0;
@@ -182,9 +366,12 @@ std::uint32_t ShaderGL::loadProgramFromSrc(const std::string& vertexSource, cons
         s_.gl.deleteShader(vs);
         s_.gl.deleteShader(fs);
     }
-    // Tambien se ejecuta con programa 0 si fallo el enlace (el original salta aqui tras borrar los shaders).
-    // El original escribe +0x18 = 0 antes de llamar a getAttributeLayoutIndex y +0x84 despues; aqui es una sola llamada.
-    s_.hooks.resetVariation(variationIndex, s_.hooks.attributeLayoutIndex(program, variationIndex));
+    // Tambien se ejecuta con programa 0 si fallo el enlace (el original salta aqui tras borrar los shaders). Escribe en la variacion
+    // `variationIndex` del vector sin comprobar el rango; aqui un indice sin variacion solo consulta el layout.
+    ShaderVariationGL* target = variationIndex >= 0 ? variation(static_cast<std::size_t>(variationIndex)) : nullptr;
+    if (target) target->field18_ = 0;
+    const int layout = s_.hooks.attributeLayoutIndex(program, variationIndex);
+    if (target) target->layoutIndex_ = layout;
     return program;
 }
 

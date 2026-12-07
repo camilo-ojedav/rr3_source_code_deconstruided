@@ -2,19 +2,24 @@
 //
 // Fuente: pseudo-C de Ghidra de las funciones 0x1581ef4..0x1588d0c (direcciones con base de carga 0x100000) con nombres
 // trasladados desde una version anterior (7.6.0). Todo es RECONSTRUCTED + TESTED (pruebas propias con un GL falso);
-// NADA esta VERIFIED contra el binario en ejecucion.
+// NADA esta VERIFIED contra el binario en ejecucion. LoadFromData (0x15876ac) usa el lector de TextureReader.hpp.
 //
-// Que NO esta reconstruido: LoadFromData (PVR/DDS; depende del lector de texturas FUN_01399868), el cargador generico
-// LoadTextureFromMemory, el caso especial de la pista "lemans" en load(), el panel ImGui de depuracion (FUN_01588990) y el
-// registro en VolatileManager. Las direcciones son Ghidra con base 0x100000.
+// Que NO esta reconstruido: el cargador generico LoadTextureFromMemory, el caso especial de la pista "lemans" en load(), el panel
+// ImGui de depuracion (FUN_01588990), el descompresor PVRTC por software (decompressPVRTC, 0x129af60: aqui es la interfaz
+// IPvrtcDecoder) y la recarga tras perder el contexto (la hace el handler, p. ej. mtTextureManager::handleVolatile).
+// El constructor sin argumentos (0x1586a88; el TSV lo llama constructor de copia) pasa un handler por defecto compartido
+// (PTR_DAT_0206e348, inferido: el que imprime "VolatileHandler unknown"); aqui se representa con handler nulo.
+// Las direcciones son Ghidra con base 0x100000.
 //
 // Disposicion del objeto original (offsets, 14.0.1 ARM64; los marcados (i) son inferidos del uso):
 //   +0x00 vtable            +0x2c/+0x30 ancho/alto de almacenamiento GL   +0x34/+0x38 ancho/alto pedidos (i)
 //   +0x44 bytes de datos    +0x48 nivel de mip maximo (indice)            +0x4c mips omitidos al cargar
 //   +0x50 formato           +0x54 es cubo                                 +0x58 numero de caras (1 o 6)
-//   +0x5c filtro lineal     +0x5d repeat                                  +0x80 VolatileObject (+0x98 indice, < 0 = libre) (i)
+//   +0x5c filtro lineal     +0x5d repeat                                  +0x80 VolatileObject (+0x98 su palabra de estado)
 //   +0x9c nombre GL         +0xa0 mtTextureTargets                        +0xa4 destino GL
 //   +0xa8 es la textura de error
+// La palabra de estado del VolatileObject tiene el bit 31 puesto (valor negativo) mientras los recursos GL siguen vivos; al perder el
+// contexto el gestor lo apaga y entonces el nombre GL ya no existe y no se debe borrar.
 #pragma once
 
 #include <cstdint>
@@ -22,8 +27,26 @@
 
 #include "rr3/render/Backend.hpp"
 #include "rr3/render/FramebufferGL.hpp"
+#include "rr3/render/TextureReader.hpp"
+#include "rr3/render/VolatileManager.hpp"
 
 namespace rr3::render {
+
+// printf_warning(char const*): mensajes de consola sin ubicacion.
+class ITextureLog {
+public:
+    virtual ~ITextureLog() = default;
+    virtual void printWarning(const std::string& text) = 0;
+};
+
+// decompressPVRTC (0x129af60): descompresor PVRTC por software a RGBA8 (el decodificador conocido de PowerVR; no reconstruido).
+// `assumeImageTiles` es el quinto argumento, que LoadFromData pasa siempre a 1 (nombre inferido).
+class IPvrtcDecoder {
+public:
+    virtual ~IPvrtcDecoder() = default;
+    virtual void decompress(const std::uint8_t* data, bool twoBitMode, int width, int height, bool assumeImageTiles,
+                            std::uint8_t* rgbaOut) = 0;
+};
 
 struct TextureServices {
     IGlApi& gl;
@@ -33,6 +56,9 @@ struct TextureServices {
     ITgaDecoder* tga;  // puede ser nulo si no se usa loadFromDataTga
     IMessageSink& messages;
     TextureGlobals& globals;
+    VolatileManager& volatileManager;  // el gestor unico del motor (PTR_DAT_02070428)
+    ITextureLog* log = nullptr;        // puede ser nulo: se pierden los avisos de consola
+    IPvrtcDecoder* pvrtc = nullptr;    // puede ser nulo: el respaldo PVRTC sube entonces pixeles a cero
 };
 
 enum class TextureFileKind { Pvr, Dds, Tga, Other };
@@ -51,7 +77,8 @@ int maxMipLevelIndex(int width, int height);         // bucle de createEmpty (0x
 
 class TextureGL : public IFramebufferTexture {
 public:
-    explicit TextureGL(const TextureServices& services);  // 0x15869a4 / 0x1581ef4 (mtTexture::mtTexture)
+    // 0x15869a4 (+ mtTexture::mtTexture 0x1581ef4): sin nombre GL, 2D; se registra en el gestor volatil con `handler` (puede ser nulo).
+    explicit TextureGL(const TextureServices& services, VolatileHandler* handler = nullptr);
     ~TextureGL();                                          // 0x1588c40 / 0x1588b84
     TextureGL(const TextureGL&) = delete;
     TextureGL& operator=(const TextureGL&) = delete;
@@ -72,9 +99,11 @@ public:
     bool repeat() const { return repeat_; }                           // +0x5d
     bool isErrorTexture() const { return isErrorTexture_; }           // +0xa8
     int dataBytes() const { return dataBytes_; }                      // +0x44
-    void setVolatileIndex(int index) { volatileIndex_ = index; }      // +0x98 (el registro en VolatileManager no esta reconstruido)
+    int mipSkip() const { return mipSkip_; }                          // +0x4c
+    VolatileObject& volatileObject() { return volatile_; }            // +0x80
+    const VolatileObject& volatileObject() const { return volatile_; }
 
-    static constexpr std::uint32_t kUnknownFormat = 0x36;  // updateFromData lo rechaza; LoadFromData lo usa como valor inicial (inferido)
+    static constexpr std::uint32_t kUnknownFormat = 0x36;  // updateFromData lo rechaza; el lector de LoadFromData empieza con este valor
 
     // 0x1586fe8 (mtTextureGL::Initialise): adopta un nombre GL ya existente.
     void adopt(int width, int height, int storageWidth, int storageHeight, std::uint32_t glName, int maxMipLevel);
@@ -95,6 +124,9 @@ public:
                         std::uint32_t dataSize);                                               // 0x158837c
     bool updateFromData(std::uint32_t format, const void* data, std::uint32_t size, int level);  // 0x1588790
     bool generateMipmaps();                                                                     // 0x15874ac
+    // 0x15876ac: crea la textura desde un archivo PVR o DDS en memoria (todas las caras y niveles), omitiendo los `mipSkip` primeros
+    // niveles. Devuelve lo que diga el lector de cabeceras (los fallos de un nivel concreto solo dan un mensaje).
+    bool loadFromData(TextureDataFormat kind, const std::uint8_t* data, std::uint32_t size, int mipSkip);
     bool loadFromDataTga(const std::uint8_t* data, std::uint32_t size);                          // 0x1587bbc
     void makeCheckerboard();                                                                    // 0x1587544: damero 64x64 magenta/negro
     bool loadError(bool useErrorTexture);                                                       // 0x15882b8
@@ -119,7 +151,7 @@ private:
     int faces_ = 0;                                        // +0x58
     bool linearFilter_ = true;                             // +0x5c (mtTexture::mtTexture: 0x0101 en +0x5c)
     bool repeat_ = true;                                   // +0x5d
-    int volatileIndex_ = INT32_MIN;                        // +0x98 (0x80000000 al construir, FUN_01629f48)
+    VolatileObjectGL volatile_;                            // +0x80 (palabra en +0x98: 0x80000000 | posicion al construir)
 };
 
 }  // namespace rr3::render

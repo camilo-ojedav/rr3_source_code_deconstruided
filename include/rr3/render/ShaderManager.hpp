@@ -7,12 +7,14 @@
 //
 // Reconstruido: LoadFileSource, el decodificador de archivos (los nombres DeScrambleData/ScrambleData estan al reves: la funcion
 // `mtShader::ScrambleData` es la que DESCIFRA), ProcessIncludes, ShaderFeatureFromString, ShaderFeaturesFromStringList,
-// LoadShader, ReleaseShader, ParseFeatures (directivas //%feature, //%debugfeature, //%debugshader, //%precompile, //%attributeID) y el
-// contador de avisos de compilacion (IsCompileInfoBlocked / AddCompileInfoCount / UnblockCompileInfo).
+// LoadShader, ReleaseShader, ParseFeatures (directivas //%feature, //%debugfeature, //%debugshader, //%precompile, //%attributeID), el
+// contador de avisos de compilacion (IsCompileInfoBlocked / AddCompileInfoCount / UnblockCompileInfo), ReloadShaderFeatures (con su final:
+// UpdateSupportedFeatures en linea), UpdateShaderFeatureVars (por la tabla de nombres; la funcion no se pudo decompilar), SetSupportedFeature,
+// ClearAllShaderVariations, los defines de features de una variacion (FUN_012cc620) y handleVolatile (FUN_012cc9f0: el gestor es el
+// VolatileHandler de todos sus shaders).
 //
-// NO reconstruido: mtShaderManager::UpdateShaderFeatureVars (15 664 bytes), ReloadShaderFeatures, ClearAllShaderVariations, la
-// carga del archivo de features y la transformacion de ruta de DeScrambleData (inserta un prefijo; no se leyo). Entran por
-// IShaderBackend / IShaderFileStore.
+// NO reconstruido: la transformacion de ruta de DeScrambleData (inserta un prefijo; no se leyo), quien escribe la bandera de precision alta
+// (+0x8c) y el resto de mtShaderManager. Lo que depende del shader GL entra por IShaderBackend / IShaderFileStore.
 //
 // La clave de cifrado de los archivos de shader esta en rr3/render/ShaderKey.hpp; el gestor la recibe por inyeccion (las pruebas usan una sintetica).
 #pragma once
@@ -27,22 +29,21 @@
 #include <string_view>
 #include <vector>
 
+#include "rr3/render/ShaderFeatureSet.hpp"
 #include "rr3/render/ShaderFeatureVars.hpp"
 #include "rr3/render/ShaderGL.hpp"
 #include "rr3/render/ShaderFeaturesFile.hpp"
+#include "rr3/render/VolatileManager.hpp"
 
 namespace rr3::render {
 
 // --- conjuntos de features -------------------------------------------------------------------------------------------------------
+// FeatureSet y kUnknownFeatureId estan en rr3/render/ShaderFeatureSet.hpp.
 
-// 0x24 bytes: un entero de cabecera (+0) y 8 palabras de bits (+4); la feature `id` es el bit id%32 de la palabra id/32 (id 0xff = "desconocida",
-// tambien se marca). Lo escribe ShaderFeaturesFromStringList y lo combina LoadShader.
-struct FeatureSet {
-    std::uint32_t header = 0;
-    std::array<std::uint32_t, 8> words{};
-    bool operator==(const FeatureSet&) const = default;
-};
-inline constexpr std::uint32_t kUnknownFeatureId = 0xff;
+// Posicion de FRAMEBUFFER_FETCH en kShaderFeatureVarNames. UpdateSupportedFeatures lee la global 0x2076888; decodificando las 190 llamadas
+// a ShaderFeatureFromString de 0x12c7170, esa global es donde se guarda el resultado de la llamada 51 (indice 50).
+inline constexpr std::size_t kFramebufferFetchVar = 50;
+static_assert(std::string_view(kShaderFeatureVarNames[kFramebufferFetchVar]) == "FRAMEBUFFER_FETCH");
 
 // Elemento de 0x48 bytes del vector de +0xc0 de mtShader: dos FeatureSet que rellena ParseFeatures: `first` = features que se encienden (obligatorias | opcionales), `second` = mascara de las permitidas (todo 1 menos las apagadas).
 struct FeatureSetPair {
@@ -117,12 +118,25 @@ int attributeIdFromName(const std::string& name);
 // devuelve un unico conjunto vacio.
 std::vector<FeatureSet> featureCombinations(const std::vector<std::uint32_t>& ids);
 
+// La parte de mtShader que vive en la subclase GL (en el original el objeto es la propia mtShaderGL). ShaderBackendGL la implementa con ShaderGL.
 class IShaderBackend {
 public:
     virtual ~IShaderBackend() = default;
     virtual void errorSources(std::string& vertex, std::string& fragment) = 0;   // vtable +0x08 = mtShaderGL::GetErrorShader (0x138740c)
-    virtual void applyFeatureSets(ShaderEntry& shader, const std::vector<FeatureSet>& sets) = 0;  // vtable +0x20 (nombre inferido)
+    // vtable +0x20 = FUN_01387444 en GL (aqui ShaderGL::createVariations): crea las variaciones que falten para esos conjuntos.
+    virtual void applyFeatureSets(ShaderEntry& shader, const std::vector<FeatureSet>& sets) = 0;
+    virtual void clearVariations(ShaderEntry& shader) = 0;                       // FUN_012c377c: borra todas las variaciones del shader
+    virtual std::vector<FeatureSet> variationKeys(const ShaderEntry& shader) = 0;  // clave (+0x60) de cada variacion, en orden del vector
     virtual void destroy(ShaderEntry& shader) = 0;
+};
+
+// Estado del dispositivo que mira UpdateSupportedFeatures (0x12cb938, copiada en linea al final de ReloadShaderFeatures).
+struct ShaderManagerCaps {
+    // **PTR_DAT_0206df38: 0 = sin contexto GL (como en las pruebas y en tools/real_shaders); con 0 no se toca ninguna feature soportada.
+    int contextKind = 0;
+    // *PTR_DAT_0206f970 + 0x7c: el driver admite framebuffer fetch (nombre deducido: mtStateMgrGLPP::CanUseFrameBufferFetch 0x158f914 devuelve
+    // false si vale 0). Con contexto y sin esto, FRAMEBUFFER_FETCH deja de estar soportada.
+    bool framebufferFetch = false;
 };
 
 // Contador de avisos de compilacion (mtShaderManager +0x7c..+0x88). Un limite negativo = sin limite.
@@ -153,24 +167,46 @@ struct ShaderManagerServices {
     std::string scrambleKey;  // cadena de PTR_PTR_020766e0: ver kShaderScrambleKey en rr3/render/ShaderKey.hpp
 };
 
-class ShaderManager {
+// El gestor es tambien el VolatileHandler de sus shaders (subobjeto +0x08 del original; LoadShader crea cada shader con `this + 8`) y la fuente
+// de features/archivos que consultan las variaciones (global PTR_DAT_02073038).
+class ShaderManager : public VolatileHandler, public IShaderSourceProvider {
 public:
     explicit ShaderManager(ShaderManagerServices services) : s_(std::move(services)) {}
 
-    // Tabla de features (mtShaderManager +0x28). La llena el archivo de features (no reconstruido).
+    void setFeatureCaps(const ShaderManagerCaps& caps) { caps_ = caps; }
+    void setForceHighPrecision(bool value) { forceHighPrecision_ = value; }  // +0x8c (quien la escribe en el original no se ha localizado)
+
+    // 0x12cb938: con contexto GL y sin framebuffer fetch en el driver, quita FRAMEBUFFER_FETCH de las soportadas.
+    void updateSupportedFeatures();
+    // 0x12cb994: marca o desmarca una feature como soportada (el original no comprueba el rango del id; aqui se ignora fuera de 0..255).
+    void setSupportedFeature(std::uint32_t id, bool supported);
+    // 0x12cc970: borra las variaciones de todos los shaders registrados, en orden de clave ("vertice_fragmento").
+    void clearAllShaderVariations();
+    // FUN_012cc9f0 (slot +0x10 del VolatileHandler, via el thunk 0x12cccfc): tras perder el contexto, para cada shader apunta las claves de
+    // sus variaciones, las borra y las vuelve a crear con esas mismas claves.
+    void handleVolatile() override;
+
+    // --- IShaderSourceProvider (lo que piden las variaciones)
+    bool loadSource(const std::string& name, std::string& out) override;              // mtShader::LoadFileSource con este gestor
+    void expandIncludes(std::string& source) override;                                 // mtShader::ProcessIncludes con este gestor
+    void writeFeatureDefines(const FeatureSet& key, std::string& out) const override;  // FUN_012cc620
+    bool forceHighPrecision() const override { return forceHighPrecision_; }           // +0x8c
+
+    // Tabla de features nombre -> id (mtShaderManager +0x28). La llena reloadShaderFeatures; declareFeature es propio de la reconstruccion
+    // (para pruebas) y no escribe la tabla inversa id -> nombre de +0x10.
     void declareFeature(const std::string& name, std::uint32_t id) { features_[name] = id; }
 
-    // 0x12caea0 + 0x12cb004: vacia la tabla y el conjunto de soportadas y carga "feats/<nombre>.feats" (RC4 + XML, ver ShaderFeaturesFile.hpp).
-    // Cada <Key> nuevo recibe el siguiente id (0..0xfd; mas -> error "Too many shader features"); un <Value> "true" (sin distinguir mayusculas)
-    // marca la feature como soportada. Claves repetidas se ignoran. Al final llama a updateShaderFeatureVars. NO reconstruido: el
-    // final de la funcion borra un bit de soportadas (la global PTR_DAT_02076888 es la de FRAMEBUFFER_FETCH) segun dos globales sin identificar.
+    // 0x12caea0 + 0x12cb004: vacia la tabla y las palabras de soportadas (la cabecera +0x58 no) y carga "feats/<nombre>.feats" (RC4 + XML, ver
+    // ShaderFeaturesFile.hpp). Cada <Key> nuevo recibe el siguiente id (0..0xfd; mas -> error "Too many shader features"); un <Value> "true"
+    // (sin distinguir mayusculas) marca la feature como soportada. Claves repetidas se ignoran. Al final, por los dos caminos (con y sin
+    // archivo), llama a updateShaderFeatureVars y despues a updateSupportedFeatures (copiada en linea en el original).
     void reloadShaderFeatures(const std::string& deviceName);
     // 0x12c7170: resuelve el id de cada una de las 190 features de kShaderFeatureVarNames (ShaderFeatureFromString(nombre, report)) y
     // lo guarda en las globales del original, aqui `featureVar(i)`. `report` = param_2 & 1: reloadShaderFeatures la llama con true si no
     // hay archivo (el "failed" de antes) y con false en el camino normal (inferido; el pseudo-C no muestra este argumento).
     void updateShaderFeatureVars(bool report);
     std::uint32_t featureVar(std::size_t index) const { return index < kShaderFeatureVarCount ? featureVars_[index] : kUnknownFeatureId; }
-    const FeatureSet& supportedFeatures() const { return supported_; }  // +0x58 (cabecera) y +0x5c (palabras)
+    const FeatureSet& supportedFeatures() const override { return supported_; }  // +0x58 (cabecera) y +0x5c (palabras)
     std::string featureName(std::uint32_t id) const;                    // arbol id -> nombre de +0x10 ("" si no existe)
 
     // 0x12cc234: id de la feature o 0xff. Con `report` muestra el error "Undeclared shader feature".
@@ -208,8 +244,10 @@ private:
     std::map<std::uint32_t, std::string> featureNames_;  // +0x10
     FeatureSet supported_;
     std::array<std::uint32_t, kShaderFeatureVarCount> featureVars_{};  // globales PTR_DAT_02076700...
-    std::map<std::string, std::unique_ptr<ShaderEntry>> shaders_;
+    std::map<std::string, std::unique_ptr<ShaderEntry>> shaders_;     // +0x40
     CompileInfoGate gate_{s_.log};
+    ShaderManagerCaps caps_;
+    bool forceHighPrecision_ = false;                                 // +0x8c (0 en el constructor 0x12cc788)
 };
 
 }  // namespace rr3::render

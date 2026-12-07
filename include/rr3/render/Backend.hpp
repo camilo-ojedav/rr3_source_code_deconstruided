@@ -57,6 +57,11 @@ struct RenderCaps {
     int glMajorVersion = 3;             // +0x0c: GL_TEXTURE_MAX_LEVEL solo si > 2; mipmaps no-POT solo si >= 3 (inferido)
     bool anisotropicFiltering = false;  // +0x82
     bool npotSupported = true;          // +0xbb (== 0 => hay que escalar a potencia de dos si glMajorVersion < 2)
+    // Banderas que consulta mtGLWrapper::IsFormatSupported (0x138ac48), nombradas por su offset. El significado sale de los formatos
+    // que habilitan (inferido): f32 ASTC, f47 ASTC 3D (junto con f32), f35 ETC1, f51 ATC, f81 DXT, f8e PVRTC, fc0 ETC2/EAC,
+    // f48 float 32, f4a float 16, f39 + f3f textura de profundidad empaquetada, f62 / f83 BGRA8888.
+    bool f32 = false, f35 = false, f39 = false, f3f = false, f47 = false, f48 = false, f4a = false;
+    bool f51 = false, f62 = false, f81 = false, f83 = false, f8e = false, fc0 = false;
 };
 
 // Informacion de formatos (mtGLWrapper::* y mtTextureReader::*). Dependen de la tabla de formatos aun sin reconstruir.
@@ -87,6 +92,9 @@ class IMessageSink {
 public:
     virtual ~IMessageSink() = default;
     virtual void error(const std::string& location, const std::string& text) = 0;
+    // ShowMessageWithCancelId(1, ...): el lector de texturas lo usa para avisos que no detienen la carga (inferido: 1 = aviso,
+    // 2 = error). Por defecto se trata como un error para que las implementaciones existentes no tengan que cambiar.
+    virtual void warning(const std::string& location, const std::string& text) { error(location, text); }
 };
 
 // Estado global compartido por todas las texturas (varios punteros PTR_DAT_* del original).
